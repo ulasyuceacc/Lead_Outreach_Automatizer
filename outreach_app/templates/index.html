@@ -348,7 +348,7 @@
           <input type="file" id="lead-file" accept=".csv,.xlsx" />
           <label class="muted"><input type="checkbox" id="exclude-generic" checked /> Genel e-postaları (info@, bilgi@) hariç tut</label>
           <button class="btn sm" onclick="uploadLeadFile()">↑ Dosyayı İçe Aktar</button>
-          <button class="btn secondary sm" onclick="importPresetFiles()">⚡ Hazır Dosyaları Yükle (ornek_lead + Karabük)</button>
+          <button class="btn secondary sm" onclick="importPresetFiles()">⚡ Hazır Çıktıları Yükle (lead_engine)</button>
         </div>
         <div id="leads-count-label" class="muted"></div>
       </div>
@@ -578,7 +578,7 @@
   <!-- TAB 6: HESAPLAR & AYARLAR -->
   <div id="tab-accounts" class="tab-pane">
     <div class="card">
-      <h3 style="margin-top:0;">Bağlı E-posta Hesapları (5 Adet example.com)</h3>
+      <h3 style="margin-top:0;">Bağlı E-posta Hesapları</h3>
       <div class="table-wrap" style="margin-bottom:14px;">
         <table>
           <thead>
@@ -703,7 +703,7 @@
     </div>
 
     <div class="card">
-      <h4 style="margin-top:0;">Hesap Bazlı Performans (5 example.com Hesabı)</h4>
+      <h4 style="margin-top:0;">Hesap Bazlı Performans</h4>
       <div class="table-wrap">
         <table>
           <thead>
@@ -1736,7 +1736,7 @@
     }
 
     if (!state.accounts.length) {
-      tb.innerHTML = `<tr><td colspan="6" class="muted">Henüz bağlı e-posta hesabı yok. Aşağıdan 5 example.com hesabınızı bağlayabilirsiniz.</td></tr>`;
+      tb.innerHTML = `<tr><td colspan="6" class="muted">Henüz bağlı e-posta hesabı yok. Aşağıdan gönderici e-posta hesaplarınızı bağlayabilirsiniz.</td></tr>`;
       return;
     }
     tb.innerHTML = state.accounts.map(a => `
