@@ -1,0 +1,26 @@
+# Environment variables, secrets & encryption keys
+.env
+.env.*
+!.env.example
+*.key
+.fernet.key
+
+# Lead input/output directories & exported spreadsheets
+lead_engine/input/
+lead_engine/outputs/
+outreach_app/data/
+*.db
+*.sqlite
+*.sqlite3
+*.xlsx
+*.xlsm
+*.csv
+
+# Python & IDE
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.vscode/
+.idea/

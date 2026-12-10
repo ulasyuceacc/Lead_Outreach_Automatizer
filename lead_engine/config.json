@@ -1,0 +1,156 @@
+{
+  "version": "2.0.0",
+  "apify": {
+    "maps_actor": "compass/crawler-google-places",
+    "search_actor": "apify/google-search-scraper",
+    "max_places_per_query": 80,
+    "language": "tr",
+    "country_code": "tr",
+    "exclude_datasets_enabled": true
+  },
+  "regions": {
+    "bati_karadeniz": ["Karabük", "Bartın", "Kastamonu", "Düzce", "Zonguldak", "Sinop", "Samsun"],
+    "ankara_cevresi": ["Ankara", "Kırıkkale", "Çankırı", "Bolu", "Eskişehir", "Konya"],
+    "marmara": ["Kocaeli", "İstanbul", "Bursa", "Tekirdağ", "Sakarya", "Yalova", "Balıkesir"]
+  },
+  "sectors": [
+    {
+      "id": "insaat_muteahhit",
+      "name": "İnşaat, Müteahhitlik & Taahhüt",
+      "gtm_priority_points": 8,
+      "queries": [
+        "inşaat şirketi",
+        "müteahhit",
+        "inşaat taahhüt",
+        "yapı inşaat",
+        "hazır beton",
+        "prefabrik çelik yapı"
+      ]
+    },
+    {
+      "id": "mep_ges",
+      "name": "Elektrik, Mekanik (HVAC), Mühendislik & GES",
+      "gtm_priority_points": 8,
+      "queries": [
+        "mühendislik",
+        "elektrik taahhüt",
+        "mekanik tesisat",
+        "güneş enerjisi",
+        "havalandırma iklimlendirme",
+        "otomasyon"
+      ]
+    },
+    {
+      "id": "sanayi_imalat",
+      "name": "Sanayi, İmalat & Demir-Çelik / Makine",
+      "gtm_priority_points": 7,
+      "queries": [
+        "organize sanayi",
+        "makine imalat",
+        "çelik konstrüksiyon",
+        "demir çelik sanayi",
+        "metal sanayi",
+        "fabrika"
+      ]
+    },
+    {
+      "id": "makine_servis",
+      "name": "İş Makinesi, Vinç Kiralama & Endüstriyel Servis",
+      "gtm_priority_points": 6,
+      "queries": [
+        "vinç kiralama",
+        "iş makinesi",
+        "jeneratör",
+        "kompresör",
+        "forklift",
+        "lojistik nakliyat"
+      ]
+    },
+    {
+      "id": "altyapi_peyzaj",
+      "name": "Altyapı, Hafriyat & Peyzaj Müteahhitliği",
+      "gtm_priority_points": 5,
+      "queries": [
+        "hafriyat",
+        "altyapı",
+        "peyzaj",
+        "madencilik taş ocağı"
+      ]
+    }
+  ],
+  "keywords": {
+    "b2b_industrial": [
+      "inşaat", "müteahhit", "taahhüt", "yapı", "şantiye", "konut proje", "beton",
+      "mühendislik", "endüstriyel", "fabrika", "sanayi", "proje", "imalat", "üretim",
+      "ges", "güneş enerji", "fotovoltaik", "hvac", "mekanik tesisat", "elektrik taahhüt",
+      "otomasyon", "trafo", "yüksek gerilim", "orta gerilim", "pano imalat",
+      "iş makinesi", "vinç", "forklift", "jeneratör", "kompresör", "hidrolik",
+      "altyapı", "hafriyat", "peyzaj", "fiber optik", "anahtar teslim", "bakım sözleşme",
+      "çelik konstrüksiyon", "demir çelik", "haddehane", "döküm", "metal", "prefabrik",
+      "lojistik", "nakliyat", "filo", "kardemir", "maden", "taş ocağı"
+    ],
+    "osb_industrial_refs": [
+      "osb", "organize sanayi", "karosb", "eskipazar osb", "kardemir", "fabrika",
+      "üretim tesisi", "lojistik merkezi", "endüstriyel tesis", "çatı ges",
+      "mw", "kwp", "trafo merkezi", "sanayi sitesi", "haddehane", "çelik",
+      "imes", "ostim", "gosb", "tosb", "dosab"
+    ],
+    "certifications": [
+      "iso 9001", "iso 45001", "ohsas 18001", "iso 14001", "tse-hyb", "tse hyb",
+      "tse", "smm", "emo", "mmo", "myk", "isg", "ce belgesi", "kalite belgesi"
+    ],
+    "project_momentum": [
+      "devam eden proje", "tamamlanan proje", "referanslar", "projelerimiz",
+      "teslim edildi", "devreye alındı", "yeni proje", "2025", "2026"
+    ],
+    "fairs_and_image": [
+      "fuar", "solarex", "isk-sodex", "win eurasia", "komatek", "eif",
+      "drone", "katalog", "kurumsal", "basında biz", "ihracat"
+    ],
+    "tech_modern_web": [
+      "teklif al", "keşif formu", "online teklif", "hızlı teklif", "iletisim-formu",
+      "wa.me", "api.whatsapp.com", "whatsapp", "gtag(", "googletagmanager",
+      "fbevents.js", "snap.licdn.com", "tawk.to", "crisp.chat", "intercom", "hubspot"
+    ],
+    "tech_team_signals": [
+      "autocad", "revit", "bim", "scada", "plc", "ms project", "erp", "crm",
+      "proje mühendisi", "planlama mühendisi", "saha mühendisi", "dijitalleşme",
+      "kariyer", "açık pozisyon", "insan kaynakları"
+    ],
+    "b2c_disqualifiers": [
+      "acil tesisatçı", "su tesisatçısı", "tıkanıklık açma", "petek temizleme",
+      "kombi tamiri", "kombi servisi", "kombicim", "kombi yedek parça",
+      "beyaz eşya servisi", "ev klima tamiri", "araç kontrol merkezi",
+      "elektrikçi usta", "avize montaj", "uydu anten", "çilingir", "bireysel tamir",
+      "nalbur", "hırdavatçı", "çiçekçi", "fidan satışı", "emlak ofisi", "gayrimenkul danışman",
+      "fabrika satış mağazası", "oto tamir", "oto yıkama", "kuaför", "berber", "market", "bakkal", "lokanta", "kafe"
+    ],
+    "enterprise_disqualifiers": [
+      "kardemir a.ş.", "karabük demir çelik", "enerjisa", "başkent edaş", "temsan",
+      "türk telekom", "vodafone", "turkcell", "karabük belediyesi", "belediye başkanlığı",
+      "il özel idaresi", "karayolları", "devlet su işleri", "dsi ", "tedaş", "teiaş",
+      "holding a.ş.", "bist:", "halka açık", "üniversitesi", "hastanesi", "müdürlüğü"
+    ],
+    "heavy_erp_lockin": [
+      "sap s/4hana", "sap erp", "oracle erp", "oracle fusion", "ifs erp"
+    ]
+  },
+  "decision_maker_roles": [
+    "Kurucu",
+    "Ortak",
+    "Patron",
+    "Yönetim Kurulu Başkanı",
+    "Genel Müdür",
+    "Genel Müdür Yardımcısı",
+    "IT Müdürü",
+    "Bilgi İşlem Müdürü",
+    "Satın Alma Müdürü",
+    "Satınalma Müdürü",
+    "Teknik Müdür",
+    "Operasyon Müdürü",
+    "Proje Müdürü",
+    "Şirket Sahibi",
+    "Müdür"
+  ],
+  "top_percent_for_dm": 0.35
+}
