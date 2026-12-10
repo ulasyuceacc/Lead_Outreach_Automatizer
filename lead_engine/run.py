@@ -21,6 +21,7 @@ from .decision_maker import build_decision_maker_list, select_top_percent
 from .enricher import enrich_companies_batch
 from .exporter import export_companies, export_cost_report, export_decision_makers
 from .scorer import score_company
+from .setup_wizard import run_setup_wizard
 from .state_manager import OUTPUT_ROOT, StateManager, normalize_domain, normalize_phone
 
 
@@ -240,7 +241,13 @@ def main() -> int:
     parser.add_argument("--expand", action="store_true", help="Mevcut şehir cache'i ile birleştirerek genişlet")
     parser.add_argument("--from-apollo-csv", type=str, default=None, help="Apollo/LeadMash CSV dosyasını $0 maliyetle zenginleştir ve 100 puanla")
     parser.add_argument("--batch-name", type=str, default=None, help="Apollo CSV çıktı klasör adı (ör. marmara_ankara)")
+    parser.add_argument("--setup", action="store_true", help="İlk kurulum sihirbazını çalıştır (config.json ve .env)")
     args = parser.parse_args()
+
+    if args.setup or not CONFIG_PATH.exists():
+        run_setup_wizard(interactive=True)
+        if args.setup and not (args.city or args.region or args.from_apollo_csv):
+            return 0
 
     config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     state = StateManager()

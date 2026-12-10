@@ -9,8 +9,12 @@ Bağımsız B2B Lead Keşif, Puanlama ve Soğuk E-posta Otomasyon & CRM Sistemi.
 ## Kurulum & Çalıştırma
 ```powershell
 pip install -r requirements.txt
-copy .env.example .env
-# .env içine APIFY_API_TOKEN ve GEMINI_API_KEY ekleyin
+# İlk kurulum sihirbazı (kendi sektör/şehir/anahtar kelimelerinizi ve .env'yi oluşturur):
+python -m lead_engine.run --setup
+
+# Veya doğrudan web arayüzünü başlatın:
 .\baslat.bat
 ```
 Web arayüzü: `http://127.0.0.1:8050`
+
+> **Apollo Link Creator Skill:** `.agent/skills/creating-apollo-links/` içinde Apollo.io filtre URL'si üreten hazır skill ve CLI aracı (`build_apollo_url.py`) yer alır.
