@@ -1,0 +1,2006 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lead_Outreach_Automatizer</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --panel-2: #162032;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --green: #10b981;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --red-bg: rgba(239, 68, 68, 0.16);
+      --red-border: rgba(239, 68, 68, 0.55);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.45;
+    }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 8px 14px; background: var(--panel-2); border-bottom: 1px solid var(--border);
+      position: sticky; top: 0; z-index: 50; flex-wrap: wrap;
+    }
+    .brand { font-size: 17px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+    .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
+    .kpis { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .kpi {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+      padding: 6px 12px; font-size: 12px; display: flex; align-items: center; gap: 6px;
+    }
+    .kpi b { font-size: 14px; }
+    .kpi.danger { border-color: var(--red-border); background: var(--red-bg); color: #fecaca; }
+    .kpi.success { border-color: rgba(16,185,129,.45); color: #a7f3d0; }
+    .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .toggle-pill {
+      display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--panel); font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .toggle-pill.on { border-color: var(--green); background: rgba(16,185,129,.18); color: #6ee7b7; }
+    .toggle-pill.off { border-color: var(--amber); background: rgba(245,158,11,.15); color: #fde68a; }
+    .app-shell {
+      display: grid;
+      grid-template-columns: 215px minmax(0, 1fr);
+      min-height: calc(100vh - 54px);
+    }
+    .sidebar {
+      background: var(--panel-2);
+      border-right: 1px solid var(--border);
+      padding: 12px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      position: sticky;
+      top: 54px;
+      height: calc(100vh - 54px);
+      overflow-y: auto;
+    }
+    .nav-btn {
+      background: transparent; color: var(--muted); border: 1px solid transparent;
+      border-radius: 8px; padding: 9px 10px; font-size: 12.5px; font-weight: 600;
+      cursor: pointer; text-align: left; display: flex; align-items: center;
+      justify-content: space-between; gap: 6px; width: 100%; transition: .15s;
+    }
+    .nav-btn:hover { color: var(--text); background: rgba(148,163,184,.08); }
+    .nav-btn.active {
+      color: #fff; background: rgba(59,130,246,.16); border-color: rgba(59,130,246,.45);
+    }
+    .badge {
+      display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
+      background: #334155; color: #e2e8f0; flex-shrink: 0;
+    }
+    .badge.red { background: var(--red); color: #fff; }
+    .badge.green { background: rgba(16,185,129,.22); color: #6ee7b7; border: 1px solid rgba(16,185,129,.4); }
+    .badge.amber { background: rgba(245,158,11,.22); color: #fcd34d; border: 1px solid rgba(245,158,11,.4); }
+    .badge.blue { background: rgba(59,130,246,.22); color: #93c5fd; border: 1px solid rgba(59,130,246,.4); }
+    .container { padding: 14px 16px; min-width: 0; width: 100%; overflow-x: hidden; }
+    @media (max-width: 960px) {
+      .app-shell { grid-template-columns: 1fr; }
+      .sidebar { position: static; height: auto; flex-direction: row; flex-wrap: wrap; border-right: none; border-bottom: 1px solid var(--border); }
+      .nav-btn { width: auto; }
+    }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+      padding: 16px; margin-bottom: 16px;
+    }
+    .toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 14px; }
+    input, select, textarea {
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 7px; padding: 7px 10px; font-size: 13px; font-family: inherit;
+    }
+    input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+    .btn {
+      background: var(--accent); color: #fff; border: none; border-radius: 7px;
+      padding: 7px 13px; font-size: 13px; font-weight: 600; cursor: pointer; transition: .15s;
+    }
+    .btn:hover { background: var(--accent-hover); }
+    .btn.secondary { background: #334155; color: #f1f5f9; }
+    .btn.secondary:hover { background: #475569; }
+    .btn.green { background: var(--green); color: #06281e; }
+    .btn.red { background: var(--red); color: #fff; }
+    .btn.sm { padding: 4px 9px; font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 9px 10px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    th { background: var(--panel-2); color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .03em; }
+    tr.overdue-row { background: var(--red-bg) !important; }
+    tr.overdue-row td { border-bottom-color: var(--red-border); }
+    tr.overdue-row td:first-child { border-left: 4px solid var(--red); }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
+    table.compact-table { table-layout: fixed; width: 100%; font-size: 12px; }
+    table.compact-table th, table.compact-table td {
+      padding: 6px 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    table.compact-table thead tr.flt-row th { padding: 4px 3px; background: var(--panel); }
+    table.compact-table thead tr.flt-row input:not([type="checkbox"]),
+    table.compact-table thead tr.flt-row select {
+      width: 100%; min-width: 0; padding: 3px 4px; font-size: 11px;
+    }
+    .split { display: grid; grid-template-columns: 330px minmax(0, 1fr); gap: 14px; min-height: 520px; }
+    .split > * { min-width: 0; }
+    @media (max-width: 960px) { .split { grid-template-columns: 1fr; } }
+    .list-item {
+      padding: 11px 12px; border-bottom: 1px solid var(--border); cursor: pointer; transition: .12s;
+    }
+    .list-item:hover, .list-item.selected { background: rgba(59,130,246,.14); }
+    .list-item.unread { border-left: 3px solid var(--accent); }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
+    .draft-card {
+      background: var(--panel-2); border: 1px solid var(--border); border-radius: 9px;
+      padding: 14px; margin-bottom: 12px;
+    }
+    .draft-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+    .toast {
+      position: fixed; bottom: 20px; right: 20px; background: #0b1220; color: #fff;
+      border: 1px solid var(--accent); padding: 11px 16px; border-radius: 8px; z-index: 999;
+      display: none; max-width: 440px; box-shadow: 0 10px 30px rgba(0,0,0,.45);
+    }
+    .modal-bg {
+      position: fixed; inset: 0; background: rgba(0,0,0,.65); display: none;
+      align-items: center; justify-content: center; z-index: 200; padding: 16px;
+    }
+    .modal {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+      width: 100%; max-width: 520px; padding: 18px;
+    }
+    .muted { color: var(--muted); font-size: 12px; }
+    .var-chip {
+      display: inline-block; padding: 2px 8px; margin: 2px; border-radius: 5px;
+      background: #0f172a; border: 1px solid var(--border); font-family: monospace; font-size: 12px; cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand">
+    <span class="brand-dot"></span>
+    Lead_Outreach_Automatizer
+  </div>
+  <div class="kpis">
+    <div class="kpi">Hesap: <b id="kpi-accounts">0</b></div>
+    <div class="kpi">Bugün: <b id="kpi-sent">0/0</b></div>
+    <div class="kpi">Taslak: <b id="kpi-drafts">0</b></div>
+    <div class="kpi danger">Sırası Gelen: <b id="kpi-overdue">0</b></div>
+    <div class="kpi success">Yeni Yanıt: <b id="kpi-replies">0</b></div>
+  </div>
+  <div class="controls">
+    <div id="auto-send-toggle" class="toggle-pill off" onclick="toggleAutoSend()" title="Otomatik gönderimi aç/kapat">
+      <span id="auto-send-label">Otomatik Gönderim: KAPALI (Taslak Modu)</span>
+    </div>
+    <button class="btn secondary sm" onclick="runSyncTick()">⟳ Senkronize Et</button>
+  </div>
+</div>
+
+<div class="app-shell">
+  <aside class="sidebar">
+    <button class="nav-btn active" data-tab="tracking" onclick="switchTab('tracking')"><span>1. Takip Paneli</span> <span class="badge red" id="nav-overdue">0</span></button>
+    <button class="nav-btn" data-tab="drafts" onclick="switchTab('drafts')"><span>2. Taslak Kuyruğu</span> <span class="badge blue" id="nav-drafts">0</span></button>
+    <button class="nav-btn" data-tab="inbox" onclick="switchTab('inbox')"><span>3. Gelen Kutusu</span> <span class="badge green" id="nav-replies">0</span></button>
+    <button class="nav-btn" data-tab="leads" onclick="switchTab('leads')"><span>4. Karar Vericiler</span> <span class="badge" id="nav-leads">0</span></button>
+    <button class="nav-btn" data-tab="templates" onclick="switchTab('templates')"><span>5. Şablonlar</span></button>
+    <button class="nav-btn" data-tab="accounts" onclick="switchTab('accounts')"><span>6. Hesap &amp; Ayar</span></button>
+    <button class="nav-btn" data-tab="reports" onclick="switchTab('reports')"><span>7. Raporlar</span></button>
+  </aside>
+
+  <main class="container">
+
+  <!-- TAB 1: TAKİP PANELİ (6 ALAN + KIRMIZI GECİKENLER ÜSTTE + ÇOKLU AŞAMA & SÜTUN FİLTRELERİ) -->
+  <div id="tab-tracking" class="tab-pane active">
+    <div class="card">
+      <div class="toolbar">
+        <input id="trk-q" placeholder="Genel arama (ad, işletme, not...)" style="min-width:210px" oninput="loadTracking()" />
+        <div style="position:relative;">
+          <button type="button" class="btn secondary sm" id="trk-stage-btn" onclick="toggleStageMultiMenu(event)">4 Aşama Seçili ▾</button>
+          <div id="trk-stage-menu" style="display:none; position:absolute; top:110%; left:0; z-index:200; background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:10px 12px; min-width:190px; box-shadow:0 10px 28px rgba(0,0,0,.55);" onclick="event.stopPropagation()">
+            <label style="display:flex; align-items:center; gap:8px; padding:3px 0; cursor:pointer;"><input type="checkbox" class="trk-st-chk" value="yazildi" onchange="onStageMultiChange()" /> Yazıldı</label>
+            <label style="display:flex; align-items:center; gap:8px; padding:3px 0; cursor:pointer;"><input type="checkbox" class="trk-st-chk" value="mail_gonderildi" onchange="onStageMultiChange()" /> Mail Gönderildi</label>
+            <label style="display:flex; align-items:center; gap:8px; padding:3px 0; cursor:pointer;"><input type="checkbox" class="trk-st-chk" value="cevap_geldi" checked onchange="onStageMultiChange()" /> Cevap Geldi</label>
+            <label style="display:flex; align-items:center; gap:8px; padding:3px 0; cursor:pointer;"><input type="checkbox" class="trk-st-chk" value="gorusme" checked onchange="onStageMultiChange()" /> Görüşme</label>
+            <label style="display:flex; align-items:center; gap:8px; padding:3px 0; cursor:pointer;"><input type="checkbox" class="trk-st-chk" value="deneme" checked onchange="onStageMultiChange()" /> Deneme</label>
+            <label style="display:flex; align-items:center; gap:8px; padding:3px 0; cursor:pointer;"><input type="checkbox" class="trk-st-chk" value="odeme" checked onchange="onStageMultiChange()" /> Ödeme</label>
+            <label style="display:flex; align-items:center; gap:8px; padding:3px 0; cursor:pointer; border-top:1px solid var(--border); margin-top:4px; padding-top:6px; color:#fca5a5;"><input type="checkbox" class="trk-st-chk" value="bounce" onchange="onStageMultiChange()" /> Bounce (İletilemedi)</label>
+            <label style="display:flex; align-items:center; gap:8px; padding:3px 0; cursor:pointer;"><input type="checkbox" class="trk-st-chk" value="arsivlendi" onchange="onStageMultiChange()" /> Arşivlendi</label>
+          </div>
+        </div>
+        <button class="btn sm" onclick="openManualModal()">+ Manuel Kayıt Ekle</button>
+        <button class="btn secondary sm" onclick="generateDueDrafts()">Takip Taslaklarını Hazırla</button>
+        <button class="btn secondary sm" onclick="resetTrackingFilters()">Temizle</button>
+        <span id="trk-count-label" class="muted" style="margin-left:auto;"></span>
+      </div>
+      <div class="table-wrap" style="max-height:600px; overflow-y:auto;">
+        <table class="compact-table">
+          <colgroup>
+            <col style="width:18%" />
+            <col style="width:19%" />
+            <col style="width:86px" />
+            <col style="width:130px" />
+            <col style="width:125px" />
+            <col style="width:135px" />
+            <col style="width:145px" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th>Ad</th>
+              <th>İşletme</th>
+              <th>Kanal</th>
+              <th>Son Mesaj Tarihi</th>
+              <th>Aşama</th>
+              <th>Sonraki Adım Tarihi</th>
+              <th>Hesap / İşlem</th>
+            </tr>
+            <tr class="flt-row">
+              <th><input id="trk-flt-ad" placeholder="Ad / E-posta..." oninput="loadTracking()" /></th>
+              <th><input id="trk-flt-isletme" placeholder="İşletme / Rol..." oninput="loadTracking()" /></th>
+              <th>
+                <select id="trk-flt-kanal" onchange="loadTracking()">
+                  <option value="">Tümü</option>
+                  <option value="Email">Email</option>
+                  <option value="WhatsApp">WhatsApp</option>
+                  <option value="Telefon">Telefon</option>
+                  <option value="LinkedIn">LinkedIn</option>
+                </select>
+              </th>
+              <th>
+                <select id="trk-flt-step" onchange="loadTracking()">
+                  <option value="all">Tümü</option>
+                  <option value="0">0 - Taslak</option>
+                  <option value="1">1. E-posta (1.G)</option>
+                  <option value="3">2. E-posta (3.G)</option>
+                  <option value="7">3. E-posta (7.G)</option>
+                  <option value="12">4. E-posta (12.G)</option>
+                </select>
+              </th>
+              <th class="muted" style="font-size:11px; text-transform:none;">Üstten çoklu seçin ↑</th>
+              <th>
+                <select id="trk-flt-due" onchange="loadTracking()">
+                  <option value="all">Tümü</option>
+                  <option value="overdue">Sıra Geldi</option>
+                  <option value="upcoming">İleri Tarihli</option>
+                  <option value="none">Tarih Yok</option>
+                </select>
+              </th>
+              <th>
+                <select id="trk-flt-acc" onchange="loadTracking()">
+                  <option value="">Tüm Hesaplar</option>
+                </select>
+              </th>
+            </tr>
+          </thead>
+          <tbody id="tracking-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 2: TASLAK & ONAY KUYRUĞU -->
+  <div id="tab-drafts" class="tab-pane">
+    <div class="card">
+      <div class="toolbar">
+        <select id="draft-status" onchange="loadDrafts()">
+          <option value="draft">Onay Bekleyen Taslaklar</option>
+          <option value="sent">Gönderilenler</option>
+          <option value="failed">Hatalılar</option>
+          <option value="cancelled">İptal Edilenler</option>
+        </select>
+        <button class="btn secondary sm" id="btn-draft-select-all" onclick="toggleAllDrafts()">☐ Tümünü Seç</button>
+        <button class="btn green sm" onclick="sendSelectedDrafts()">✓ Seçilenleri Gönder</button>
+        <button class="btn red sm" onclick="deleteSelectedDrafts()">✕ Seçilenleri Sil (Discard)</button>
+        <button class="btn secondary sm" onclick="generateDueDrafts()">Vadesi Gelen Takipleri Hazırla</button>
+        <span class="muted">Not: Otomatik Gönderim KAPALI olduğu sürece hiçbir e-posta siz "Gönder" demeden çıkmaz.</span>
+      </div>
+      <div id="bulk-send-bar" style="display:none; background:var(--panel-2); border:1px solid var(--green); border-radius:8px; padding:10px 12px; margin-bottom:12px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:6px; font-size:12.5px;">
+          <b id="bulk-send-text">Aralıklı gönderim çalışıyor...</b>
+          <div style="display:flex; gap:10px; align-items:center;">
+            <span id="bulk-send-stats" class="muted"></span>
+            <button class="btn red sm" id="btn-bulk-cancel" onclick="cancelBulkSend()">Durdur</button>
+          </div>
+        </div>
+        <div style="height:7px; background:var(--bg); border-radius:4px; overflow:hidden;">
+          <div id="bulk-send-fill" style="height:100%; width:0%; background:var(--green); transition:width .25s;"></div>
+        </div>
+      </div>
+      <div id="drafts-list"></div>
+    </div>
+  </div>
+
+  <!-- TAB 3: BİRLEŞİK GELEN KUTUSU -->
+  <div id="tab-inbox" class="tab-pane">
+    <div class="card">
+      <div class="toolbar">
+        <select id="inbox-tab" onchange="loadInbox()">
+          <option value="replies">Kampanya Yanıtları</option>
+          <option value="all">Tüm Gelen Kutusu (5 Hesap)</option>
+          <option value="bounces">Bounce / Otomatik Yanıtlar</option>
+        </select>
+        <select id="inbox-account" onchange="loadInbox()">
+          <option value="">Tüm Hesaplar</option>
+        </select>
+        <input id="inbox-q" placeholder="Gönderen veya konu ara..." style="min-width:220px" oninput="loadInbox()" />
+        <button class="btn sm" onclick="syncAllInboxes()">⟳ 5 Hesabı Şimdi Senkronize Et</button>
+      </div>
+      <div class="split">
+        <div class="table-wrap" id="inbox-list" style="max-height:600px; overflow-y:auto;"></div>
+        <div class="card" id="inbox-reader" style="margin:0;">
+          <div class="muted">Okumak ve doğrudan yanıtlamak için soldan bir mesaj seçin.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 4: ŞİRKETLER & KARAR VERİCİLER (IMPORT + ARAMA + SEKANSA EKLE) -->
+  <div id="tab-leads" class="tab-pane">
+    <div class="card">
+      <div class="toolbar" style="justify-content:space-between;">
+        <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+          <input type="file" id="lead-file" accept=".csv,.xlsx" />
+          <label class="muted"><input type="checkbox" id="exclude-generic" checked /> Genel e-postaları (info@, bilgi@) hariç tut</label>
+          <button class="btn sm" onclick="uploadLeadFile()">↑ Dosyayı İçe Aktar</button>
+          <button class="btn secondary sm" onclick="importPresetFiles()">⚡ Hazır Dosyaları Yükle (baretai_lead + Karabük)</button>
+        </div>
+        <div id="leads-count-label" class="muted"></div>
+      </div>
+      <div class="toolbar">
+        <select id="enroll-sector">
+          <option value="">Sektör Şablonu: Otomatik Eşleştir</option>
+          <option value="genel">Genel / Varsayılan</option>
+          <option value="insaat">İnşaat, Müteahhitlik &amp; Taahhüt</option>
+          <option value="mep_ges">Elektrik, Mekanik (HVAC), Mühendislik &amp; GES</option>
+          <option value="sanayi">Sanayi, İmalat &amp; Demir-Çelik / Makine</option>
+          <option value="makine_servis">İş Makinesi, Vinç &amp; Servis</option>
+        </select>
+        <select id="enroll-account">
+          <option value="">Gönderici Hesap: Otomatik Dağıt (5 Hesap)</option>
+        </select>
+        <button class="btn green sm" onclick="enrollSelectedLeads()">+ Sekansa Al</button>
+        <button class="btn sm" onclick="verifySelectedLeadsMv()">✓ MV Doğrula</button>
+        <button class="btn secondary sm" id="btn-lead-archive" onclick="archiveSelectedLeads()">Arşivle</button>
+        <button class="btn red sm" onclick="deleteSelectedLeads()">Sil</button>
+        <button class="btn secondary sm" onclick="resetLeadFilters()">Temizle</button>
+        <div style="margin-left:auto; display:flex; align-items:center; gap:6px;">
+          <select id="lead-page-size" onchange="leadPage=0; loadLeads();" style="padding:4px 6px; font-size:12px;">
+            <option value="100">100 / sayfa</option>
+            <option value="200" selected>200 / sayfa</option>
+            <option value="500">500 / sayfa</option>
+          </select>
+          <button class="btn secondary sm" id="btn-lead-prev" onclick="changeLeadPage(-1)">← Önceki</button>
+          <span id="lead-page-info" class="muted" style="min-width:95px; text-align:center;">Sayfa 1 / 1</span>
+          <button class="btn secondary sm" id="btn-lead-next" onclick="changeLeadPage(1)">Sonraki →</button>
+        </div>
+      </div>
+      <div id="mv-progress-bar" style="display:none; background:var(--panel-2); border:1px solid var(--accent); border-radius:8px; padding:10px 12px; margin-bottom:10px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:6px; font-size:12.5px;">
+          <b id="mv-progress-text">MillionVerifier çalışıyor...</b>
+          <span id="mv-progress-stats" class="muted"></span>
+        </div>
+        <div style="height:7px; background:var(--bg); border-radius:4px; overflow:hidden;">
+          <div id="mv-progress-fill" style="height:100%; width:0%; background:var(--green); transition:width .25s;"></div>
+        </div>
+      </div>
+      <div class="table-wrap" style="max-height:560px; overflow-y:auto;">
+        <table class="compact-table">
+          <colgroup>
+            <col style="width:28px" />
+            <col style="width:76px" />
+            <col style="width:52px" />
+            <col style="width:12%" />
+            <col style="width:16%" />
+            <col style="width:11%" />
+            <col style="width:14%" />
+            <col style="width:74px" />
+            <col style="width:8%" />
+            <col style="width:12%" />
+            <col style="width:72px" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th><input type="checkbox" id="lead-check-all" onchange="toggleAllLeads(this.checked)" /></th>
+              <th>Durum</th>
+              <th>Puan</th>
+              <th>Karar Verici</th>
+              <th>İşletme</th>
+              <th>Rol</th>
+              <th>E-posta</th>
+              <th title="MillionVerifier Verified">MV</th>
+              <th>Şehir</th>
+              <th>Sektör</th>
+              <th>Detay</th>
+            </tr>
+            <tr class="flt-row">
+              <th></th>
+              <th>
+                <select id="flt-enrolled" onchange="loadLeads()">
+                  <option value="not_enrolled">Hazır</option>
+                  <option value="all">Tümü</option>
+                  <option value="enrolled">Sekansta</option>
+                  <option value="archived">Arşiv</option>
+                </select>
+              </th>
+              <th>
+                <select id="flt-score" onchange="loadLeads()">
+                  <option value="all">Tümü</option>
+                  <option value="80+">80+</option>
+                  <option value="60-79">60-79</option>
+                  <option value="60+">60+</option>
+                  <option value="40-59">40-59</option>
+                  <option value="0-39">0-39</option>
+                </select>
+              </th>
+              <th>
+                <input id="flt-name" placeholder="3+ harf" oninput="onLeadTextFilter(this)" />
+              </th>
+              <th>
+                <input id="flt-company" placeholder="3+ harf" oninput="onLeadTextFilter(this)" />
+              </th>
+              <th>
+                <select id="flt-role" onchange="loadLeads()">
+                  <option value="">Tümü</option>
+                </select>
+              </th>
+              <th>
+                <select id="flt-email-type" onchange="loadLeads()">
+                  <option value="personal">Kişisel</option>
+                  <option value="all">Tümü</option>
+                  <option value="generic">Genel</option>
+                </select>
+              </th>
+              <th>
+                <select id="flt-mv" onchange="loadLeads()">
+                  <option value="all">Tümü</option>
+                  <option value="unverified">Bekliyor</option>
+                  <option value="ok">OK</option>
+                  <option value="catch_all">Catch-All</option>
+                  <option value="invalid_any">Geçersiz</option>
+                  <option value="unknown">Bilinmiyor</option>
+                </select>
+              </th>
+              <th>
+                <select id="flt-city" onchange="loadLeads()">
+                  <option value="">Tümü</option>
+                </select>
+              </th>
+              <th>
+                <select id="flt-sector" onchange="loadLeads()">
+                  <option value="">Tümü</option>
+                </select>
+              </th>
+              <th>
+                <select id="flt-cloud" onchange="loadLeads()" title="Bulut Mail Filtresi">
+                  <option value="">Bulut: Tümü</option>
+                </select>
+              </th>
+            </tr>
+          </thead>
+          <tbody id="leads-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 5: ŞABLONLAR (SEKTÖRE ÖZEL 1/3/7/12. GÜN) -->
+  <div id="tab-templates" class="tab-pane">
+    <div class="card">
+      <div class="toolbar">
+        <select id="tpl-sector" onchange="renderSelectedTemplate()"></select>
+        <select id="tpl-day" onchange="renderSelectedTemplate()">
+          <option value="1">1. Gün (İlk Mesaj)</option>
+          <option value="3">3. Gün (1. Takip)</option>
+          <option value="7">7. Gün (2. Takip)</option>
+          <option value="12">12. Gün (Son Takip / Kapanış)</option>
+        </select>
+        <button class="btn sm" onclick="saveTemplate()">Şablonu Kaydet</button>
+      </div>
+      <div style="margin-bottom:10px;">
+        <span class="muted">Değişkenler (tıklayıp kopyalayın):</span>
+        <span class="var-chip" onclick="copyVar('{{hitap}}')">{{hitap}}</span>
+        <span class="var-chip" onclick="copyVar('{{ad}}')">{{ad}}</span>
+        <span class="var-chip" onclick="copyVar('{{isletme}}')">{{isletme}}</span>
+        <span class="var-chip" onclick="copyVar('{{rol}}')">{{rol}}</span>
+        <span class="var-chip" onclick="copyVar('{{sehir}}')">{{sehir}}</span>
+        <span class="var-chip" onclick="copyVar('{{sektor}}')">{{sektor}}</span>
+        <span class="var-chip" onclick="copyVar('{{onemli_not}}')">{{onemli_not}}</span>
+      </div>
+      <div style="display:flex; flex-direction:column; gap:10px;">
+        <input id="tpl-subject" placeholder="E-posta Konusu" />
+        <textarea id="tpl-body" rows="10" placeholder="E-posta Gövdesi"></textarea>
+      </div>
+    </div>
+
+    <!-- A/B TESTİ (1. GÜN) -->
+    <div class="card">
+      <div class="toolbar" style="justify-content:space-between;">
+        <div>
+          <h3 style="margin:0;">1. Gün A/B Testi Oluştur (Eşit %50 / %50 Dengeli Rastgele Dağıtım)</h3>
+          <div class="muted">Test aktifken sekansa alınan 1. gün e-postaları A ve B varyantlarına eşit ve rastgele dağıtılır; hedef sayıya ulaşınca test otomatik tamamlanır.</div>
+        </div>
+        <button class="btn secondary sm" onclick="prefillAbFromCurrent()">Mevcut 1. Gün Şablonundan Doldur</button>
+      </div>
+      <div class="toolbar">
+        <input id="ab-name" placeholder="Test Adı (ör. Paragraf Sırası Testi)" style="min-width:230px" />
+        <select id="ab-sector">
+          <option value="all">Hedef Sektör: Tüm Sektörler</option>
+          <option value="genel">Genel / Varsayılan</option>
+          <option value="insaat">İnşaat, Müteahhitlik &amp; Taahhüt</option>
+          <option value="mep_ges">Elektrik, Mekanik (HVAC), Mühendislik &amp; GES</option>
+          <option value="sanayi">Sanayi, İmalat &amp; Demir-Çelik / Makine</option>
+          <option value="makine_servis">İş Makinesi, Vinç &amp; Servis</option>
+        </select>
+        <label class="muted">Toplam Gönderim (N):
+          <input id="ab-target" type="number" min="2" max="5000" value="100" style="width:90px; margin-left:4px;" />
+        </label>
+        <button class="btn green sm" onclick="createAbTest()">▶ A/B Testini Başlat</button>
+      </div>
+      <div class="grid-2">
+        <div class="card" style="background:var(--panel-2); margin:0;">
+          <h4 style="margin-top:0;">Varyant A (50%)</h4>
+          <input id="ab-subj-a" placeholder="Konu A (ör. Tanışma)" style="width:100%; margin-bottom:8px;" />
+          <textarea id="ab-body-a" rows="9" style="width:100%;" placeholder="1. Gün A metni ({{hitap}}, {{isletme}} kullanabilirsiniz)"></textarea>
+        </div>
+        <div class="card" style="background:var(--panel-2); margin:0;">
+          <h4 style="margin-top:0;">Varyant B (50%)</h4>
+          <input id="ab-subj-b" placeholder="Konu B (ör. Tanışma)" style="width:100%; margin-bottom:8px;" />
+          <textarea id="ab-body-b" rows="9" style="width:100%;" placeholder="1. Gün B metni ({{hitap}}, {{isletme}} kullanabilirsiniz)"></textarea>
+        </div>
+      </div>
+
+      <h4 style="margin:16px 0 8px;">Mevcut A/B Testleri</h4>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Test Adı</th>
+              <th>Sektör</th>
+              <th>İlerleme (Gönderilen / Hedef)</th>
+              <th>A (Gönd / Cevap)</th>
+              <th>B (Gönd / Cevap)</th>
+              <th>Durum</th>
+              <th>İşlem</th>
+            </tr>
+          </thead>
+          <tbody id="ab-tests-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 6: HESAPLAR & AYARLAR -->
+  <div id="tab-accounts" class="tab-pane">
+    <div class="card">
+      <h3 style="margin-top:0;">Bağlı E-posta Hesapları (5 Adet baret.ai)</h3>
+      <div class="table-wrap" style="margin-bottom:14px;">
+        <table>
+          <thead>
+            <tr>
+              <th>E-posta</th>
+              <th>Protokol</th>
+              <th>Bugün / Günlük Limit</th>
+              <th>Aktif</th>
+              <th>Durum</th>
+              <th>İşlem</th>
+            </tr>
+          </thead>
+          <tbody id="accounts-tbody"></tbody>
+        </table>
+      </div>
+
+      <div class="grid-2">
+        <div class="card" style="background:var(--panel-2); margin:0;">
+          <h4 style="margin-top:0;">A) Google Workspace — Gmail OAuth2 API (Ana Yöntem)</h4>
+          <p class="muted">
+            1. Google Cloud Console &rarr; <b>APIs &amp; Services &rarr; Enable Gmail API</b><br/>
+            2. OAuth Consent Screen &rarr; <b>Internal</b> (Workspace içi onay gerekmez)<br/>
+            3. Credentials &rarr; OAuth Client ID (Web App) &rarr; Redirect URI:<br/>
+            <code>http://127.0.0.1:8050/api/oauth/google/callback</code>
+          </p>
+          <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:10px;">
+            <input id="set-google-client-id" placeholder="OAuth Client ID (ör. 12345-abc.apps.googleusercontent.com)" />
+            <input id="set-google-client-secret" type="password" placeholder="OAuth Client Secret (ör. GOCSPX-...)" />
+            <div style="display:flex; gap:8px;">
+              <button class="btn secondary sm" onclick="saveOAuthCreds()">OAuth Bilgilerini Kaydet</button>
+              <button class="btn sm" onclick="startGoogleOAuth()">+ Google Workspace Hesabı Bağla</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="background:var(--panel-2); margin:0;">
+          <h4 style="margin-top:0;">B) SMTP / IMAP — App Password (Yedek Yöntem)</h4>
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+            <input id="smtp-email" placeholder="ornek@baret.ai" />
+            <input id="smtp-name" placeholder="Görünen Ad (ör. Ulaş Yüce)" />
+            <input id="smtp-pass" type="password" placeholder="Uygulama Şifresi (App Password)" />
+            <input id="smtp-limit" type="number" value="20" placeholder="Günlük Limit" />
+            <input id="smtp-host" value="smtp.gmail.com" placeholder="SMTP Host" />
+            <input id="imap-host" value="imap.gmail.com" placeholder="IMAP Host" />
+          </div>
+          <button class="btn secondary sm" style="margin-top:10px;" onclick="addSmtpAccount()">+ SMTP/IMAP Hesabı Ekle</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-top:0;">Gönderim, Mesai Saati &amp; Arşivleme Ayarları</h3>
+      <div class="grid-2">
+        <div>
+          <label class="muted">Hesap Başına Günlük Toplam E-posta Limiti (Varsayılan: 20)</label>
+          <div style="display:flex; gap:10px; align-items:center; margin:6px 0 12px; flex-wrap:wrap;">
+            <input id="set-daily-limit" type="number" min="1" max="500" value="20" style="width:95px" oninput="updateNewLimitHint()" />
+            <label class="muted" style="display:flex; align-items:center; gap:5px;">
+              <input type="checkbox" id="set-apply-limit-all" checked /> Tüm bağlı hesaplara uygula
+            </label>
+          </div>
+          <label class="muted">Günlük Yeni Adrese E-posta Gönderim Limiti (Hesap Başına — 1. Gün)</label>
+          <div style="display:flex; gap:10px; align-items:center; margin:6px 0 12px; flex-wrap:wrap;">
+            <input id="set-daily-new-limit" type="number" min="1" max="200" value="5" style="width:95px" />
+            <span id="new-limit-hint" class="muted">Önerilen güvenli değer: 5 (20 ÷ 4 adım: 1., 3., 7., 12. gün)</span>
+          </div>
+          <label class="muted">Mesai Saatleri Başlangıç / Bitiş (TR)</label>
+          <div style="display:flex; gap:8px; margin:6px 0 12px;">
+            <input id="set-bh-start" value="08:30" style="width:110px" />
+            <input id="set-bh-end" value="17:30" style="width:110px" />
+            <label class="muted" style="display:flex; align-items:center; gap:5px;">
+              <input type="checkbox" id="set-bh-enabled" checked /> Mesai saati koruması aktif
+            </label>
+          </div>
+          <label class="muted">E-postalar Arası Rastgele Aralık (Saniye — Min / Max)</label>
+          <div style="display:flex; gap:8px; margin:6px 0 12px;">
+            <input id="set-jitter-min" type="number" value="180" style="width:110px" />
+            <input id="set-jitter-max" type="number" value="420" style="width:110px" />
+          </div>
+        </div>
+        <div>
+          <label class="muted">12. Gün Sonrası Otomatik Arşiv Bekleme (Gün)</label>
+          <input id="set-archive-days" type="number" value="3" style="width:120px; display:block; margin:6px 0 12px;" />
+          <label class="muted">Opt-out / KVKK Alt Bilgisi (Boş bırakılırsa eklenmez)</label>
+          <input id="set-optout" style="width:100%; margin:6px 0 12px;" />
+        </div>
+      </div>
+      <button class="btn sm" onclick="saveGeneralSettings()">Ayarları Kaydet</button>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-top:0;">MillionVerifier E-posta Doğrulama API (Her E-posta Yalnızca 1 Kez Doğrulanır)</h3>
+      <p class="muted">Doğrulanan her e-posta kalıcı önbelleğe (<code>verified_email_cache</code>) yazılır; ileride aynı e-posta başka dosyalardan gelse bile tekrar API kredisi harcanmaz.</p>
+      <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+        <input id="set-mv-key" type="password" placeholder="MillionVerifier API Key" style="min-width:300px;" />
+        <button class="btn sm" onclick="saveMvKey()">API Anahtarını Kaydet</button>
+        <button class="btn secondary sm" onclick="checkMvCredits()">Kalan Krediyi Sorgula</button>
+        <span id="mv-credits-label" class="muted"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 7: RAPORLAR & GENEL İSTATİSTİKLER -->
+  <div id="tab-reports" class="tab-pane">
+    <div class="card">
+      <div class="toolbar" style="justify-content:space-between;">
+        <h3 style="margin:0;">Genel Performans Raporu</h3>
+        <button class="btn secondary sm" onclick="loadReports()">⟳ Raporu Yenile</button>
+      </div>
+      <div id="rep-kpis" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:12px; margin-bottom:16px;"></div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h4 style="margin-top:0;">Aşama (Statü) Dağılımı</h4>
+        <div id="rep-stages"></div>
+      </div>
+      <div class="card">
+        <h4 style="margin-top:0;">MillionVerifier &amp; Lead Havuzu Durumu</h4>
+        <div id="rep-mv"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h4 style="margin-top:0;">Hesap Bazlı Performans (5 baret.ai Hesabı)</h4>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>E-posta Hesabı</th>
+              <th>Durum</th>
+              <th>Bugün / Limit</th>
+              <th>Toplam Gönderilen</th>
+              <th>Cevap Gelen</th>
+              <th>Cevap Oranı</th>
+              <th>Bounce</th>
+            </tr>
+          </thead>
+          <tbody id="rep-accounts-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h4 style="margin-top:0;">Adım Bazlı Gönderim (1 / 3 / 7 / 12. Gün) &amp; Sektör Özeti</h4>
+        <div id="rep-steps" style="display:flex; gap:10px; flex-wrap:wrap; margin-bottom:14px;"></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Sektör</th><th>Sekans</th><th>Cevap</th><th>Görüşme</th><th>Deneme</th><th>Ödeme</th></tr>
+            </thead>
+            <tbody id="rep-sectors-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <h4 style="margin-top:0;">Son 14 Gün Gönderim &amp; Yanıt Trendi</h4>
+        <div class="table-wrap" style="max-height:320px; overflow-y:auto;">
+          <table>
+            <thead>
+              <tr><th>Tarih</th><th>Gönderilen</th><th>Gelen Yanıt</th></tr>
+            </thead>
+            <tbody id="rep-daily-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h4 style="margin-top:0;">1. Gün A/B Testi Sonuçları</h4>
+      <div id="rep-ab-tests"></div>
+    </div>
+  </div>
+  </main>
+</div>
+
+<!-- MANUAL TRACKING MODAL -->
+<div class="modal-bg" id="manual-modal">
+  <div class="modal">
+    <h3 style="margin-top:0;">Manuel Takip Kaydı Ekle</h3>
+    <div style="display:flex; flex-direction:column; gap:8px;">
+      <input id="m-name" placeholder="Ad Soyad *" />
+      <input id="m-company" placeholder="İşletme Adı *" />
+      <input id="m-email" placeholder="E-posta (opsiyonel)" />
+      <input id="m-phone" placeholder="Telefon / WhatsApp (opsiyonel)" />
+      <div style="display:flex; gap:8px;">
+        <select id="m-channel" style="flex:1">
+          <option value="WhatsApp">WhatsApp</option>
+          <option value="Email">Email</option>
+          <option value="Telefon">Telefon</option>
+          <option value="LinkedIn">LinkedIn</option>
+        </select>
+        <select id="m-stage" style="flex:1">
+          <option value="yazildi">Yazıldı</option>
+          <option value="mail_gonderildi">Mail Gönderildi</option>
+          <option value="cevap_geldi">Cevap Geldi</option>
+          <option value="gorusme">Görüşme</option>
+          <option value="deneme">Deneme</option>
+          <option value="odeme">Ödeme</option>
+        </select>
+      </div>
+      <label class="muted">Sonraki Adım Tarihi</label>
+      <input id="m-next" type="date" />
+      <textarea id="m-notes" rows="3" placeholder="Notlar"></textarea>
+      <div style="display:flex; gap:8px; justify-content:flex-end; margin-top:6px;">
+        <button class="btn secondary sm" onclick="closeManualModal()">Vazgeç</button>
+        <button class="btn sm" onclick="saveManualTracking()">Kaydet</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- LEAD DETAIL MODAL -->
+<div class="modal-bg" id="lead-detail-modal" onclick="if(event.target===this) closeLeadDetailModal()">
+  <div class="modal" style="max-width:680px; max-height:88vh; overflow-y:auto;">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; border-bottom:1px solid var(--border); padding-bottom:10px; margin-bottom:12px;">
+      <div>
+        <h3 id="ld-title" style="margin:0;">Karar Verici Detayı</h3>
+        <div id="ld-subtitle" class="muted"></div>
+      </div>
+      <button class="btn secondary sm" onclick="closeLeadDetailModal()">✕ Kapat</button>
+    </div>
+    <div id="ld-body"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+  let state = {
+    autoSend: false,
+    accounts: [],
+    templates: [],
+    inboxMessages: [],
+    selectedInboxId: null,
+  };
+
+  const STAGE_LABELS = {
+    yazildi: "Yazıldı",
+    mail_gonderildi: "Mail Gönderildi",
+    cevap_geldi: "Cevap Geldi",
+    gorusme: "Görüşme",
+    deneme: "Deneme",
+    odeme: "Ödeme",
+    bounce: "Bounce (İletilemedi)",
+    arsivlendi: "Arşivlendi",
+  };
+
+  function toast(msg, isErr = false) {
+    const el = document.getElementById("toast");
+    el.textContent = msg;
+    el.style.borderColor = isErr ? "#ef4444" : "#3b82f6";
+    el.style.display = "block";
+    clearTimeout(window._t);
+    window._t = setTimeout(() => el.style.display = "none", 3800);
+  }
+
+  async function api(url, opts = {}) {
+    const res = await fetch(url, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "İstek başarısız");
+    return data;
+  }
+
+  function fmtDate(iso) {
+    if (!iso) return "—";
+    const d = new Date(iso);
+    if (isNaN(d)) return iso;
+    return d.toLocaleDateString("tr-TR", { day: "2-digit", month: "2-digit", year: "numeric" });
+  }
+
+  function switchTab(name) {
+    document.querySelectorAll(".tab-pane").forEach(p => p.classList.remove("active"));
+    document.querySelectorAll(".nav-btn").forEach(b => b.classList.remove("active"));
+    document.getElementById("tab-" + name).classList.add("active");
+    document.querySelector(`.nav-btn[data-tab="${name}"]`).classList.add("active");
+    if (name === "tracking") loadTracking();
+    if (name === "drafts") loadDrafts();
+    if (name === "inbox") loadInbox();
+    if (name === "leads") { loadLeadFilterOptions(); loadLeads(); }
+    if (name === "templates") loadTemplates();
+    if (name === "accounts") { loadAccounts(); loadSettings(); }
+    if (name === "reports") loadReports();
+  }
+
+  async function loadDashboard() {
+    const d = await api("/api/dashboard");
+    state.autoSend = d.auto_send_enabled;
+    document.getElementById("kpi-accounts").textContent = `${d.active_accounts}/${d.connected_accounts}`;
+    document.getElementById("kpi-sent").textContent = `${d.sent_today}/${d.total_daily_cap}`;
+    document.getElementById("kpi-drafts").textContent = d.pending_drafts;
+    document.getElementById("kpi-overdue").textContent = d.overdue_count;
+    document.getElementById("kpi-replies").textContent = d.unread_replies;
+    document.getElementById("nav-overdue").textContent = d.overdue_count;
+    document.getElementById("nav-drafts").textContent = d.pending_drafts;
+    document.getElementById("nav-replies").textContent = d.unread_replies;
+    document.getElementById("nav-leads").textContent = d.total_leads;
+
+    const pill = document.getElementById("auto-send-toggle");
+    const lbl = document.getElementById("auto-send-label");
+    if (state.autoSend) {
+      pill.className = "toggle-pill on";
+      lbl.textContent = "Otomatik Gönderim: AÇIK";
+    } else {
+      pill.className = "toggle-pill off";
+      lbl.textContent = "Otomatik Gönderim: KAPALI (Taslak Modu)";
+    }
+  }
+
+  async function toggleAutoSend() {
+    const next = !state.autoSend;
+    if (next && !confirm("Otomatik Gönderim AÇILACAK. Mesai saatleri içinde vadesi gelen taslaklar hesap limitlerine göre otomatik gönderilecek. Onaylıyor musunuz?")) return;
+    await api("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ values: { auto_send_enabled: next ? "true" : "false" } }),
+    });
+    toast(next ? "Otomatik gönderim AÇILDI." : "Otomatik gönderim KAPATILDI (Taslak Modu).");
+    loadDashboard();
+  }
+
+  async function runSyncTick() {
+    try {
+      const r = await api("/api/scheduler/tick", { method: "POST" });
+      toast(`Senkron tamamlandı: ${r.accounts_synced} hesap tarandı, +${r.drafts_generated} taslak, ${r.archived} arşiv, ${r.auto_sent} oto-gönderim.`);
+      loadDashboard();
+      loadTracking();
+    } catch (e) { toast(e.message, true); }
+  }
+
+  // --- TRACKING PANEL ---
+  document.addEventListener("click", () => {
+    const m = document.getElementById("trk-stage-menu");
+    if (m) m.style.display = "none";
+  });
+
+  function toggleStageMultiMenu(ev) {
+    ev.stopPropagation();
+    const m = document.getElementById("trk-stage-menu");
+    m.style.display = (m.style.display === "block") ? "none" : "block";
+  }
+
+  function onStageMultiChange() {
+    const sel = Array.from(document.querySelectorAll(".trk-st-chk:checked")).map(c => c.value);
+    const btn = document.getElementById("trk-stage-btn");
+    if (!sel.length) btn.textContent = "Aşama: Aktifler ▾";
+    else if (sel.length === 1) btn.textContent = `${STAGE_LABELS[sel[0]] || sel[0]} ▾`;
+    else btn.textContent = `${sel.length} Aşama Seçili ▾`;
+    loadTracking();
+  }
+
+  function resetTrackingFilters() {
+    document.getElementById("trk-q").value = "";
+    document.getElementById("trk-flt-ad").value = "";
+    document.getElementById("trk-flt-isletme").value = "";
+    document.getElementById("trk-flt-kanal").value = "";
+    document.getElementById("trk-flt-step").value = "all";
+    document.getElementById("trk-flt-due").value = "all";
+    document.getElementById("trk-flt-acc").value = "";
+    const defaultStages = new Set(["cevap_geldi", "gorusme", "deneme", "odeme"]);
+    document.querySelectorAll(".trk-st-chk").forEach(c => c.checked = defaultStages.has(c.value));
+    document.getElementById("trk-stage-btn").textContent = "4 Aşama Seçili ▾";
+    loadTracking();
+  }
+
+  function stepBadgeLabel(stepDay) {
+    if (!stepDay || stepDay === 0) return "Taslak (Gönderilmedi)";
+    if (stepDay === 1) return "1. E-posta (1. Gün)";
+    if (stepDay === 3) return "2. E-posta (3. Gün)";
+    if (stepDay === 7) return "3. E-posta (7. Gün)";
+    if (stepDay === 12) return "4. E-posta (12. Gün)";
+    return `${stepDay}. Gün E-postası`;
+  }
+
+  async function loadTracking() {
+    const q = encodeURIComponent(document.getElementById("trk-q").value || "");
+    const adQ = encodeURIComponent(document.getElementById("trk-flt-ad").value || "");
+    const isQ = encodeURIComponent(document.getElementById("trk-flt-isletme").value || "");
+    const kanal = encodeURIComponent(document.getElementById("trk-flt-kanal").value || "");
+    const step = encodeURIComponent(document.getElementById("trk-flt-step").value || "all");
+    const due = encodeURIComponent(document.getElementById("trk-flt-due").value || "all");
+    const acc = encodeURIComponent(document.getElementById("trk-flt-acc").value || "");
+    const selectedStages = Array.from(document.querySelectorAll(".trk-st-chk:checked")).map(c => c.value);
+    const stagesParam = encodeURIComponent(selectedStages.join(","));
+
+    const rows = await api(
+      `/api/tracking?stages=${stagesParam}&q=${q}&ad_q=${adQ}&isletme_q=${isQ}&channel=${kanal}&step_filter=${step}&due_filter=${due}${acc ? "&account_id=" + acc : ""}`
+    );
+    document.getElementById("trk-count-label").textContent = `Gösterilen: ${rows.length} kayıt`;
+    const tb = document.getElementById("tracking-tbody");
+    if (!rows.length) {
+      tb.innerHTML = `<tr><td colspan="7" class="muted">Seçilen filtrelere uyan kayıt bulunamadı.</td></tr>`;
+      return;
+    }
+    const now = new Date();
+    const trNow = new Date(now.toLocaleString("en-US", { timeZone: "Europe/Istanbul" }));
+    const nextWorkday = (() => {
+      const d = new Date(trNow);
+      d.setDate(d.getDate() + 1);
+      while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() + 1);
+      return d.toLocaleDateString("tr-TR", { day: "2-digit", month: "2-digit", year: "numeric" });
+    })();
+
+    window._trkNotes = {};
+    tb.innerHTML = rows.map(r => {
+      window._trkNotes[r.id] = r.notes || "";
+      const dateVal = r.sonraki_adim_tarihi ? r.sonraki_adim_tarihi.slice(0, 10) : "";
+      const stageOpts = Object.entries(STAGE_LABELS).map(([k, v]) => `<option value="${k}" ${r.asama === k ? "selected" : ""}>${v}</option>`).join("");
+      const chOpts = ["Email", "WhatsApp", "Telefon", "LinkedIn"].map(c => `<option value="${c}" ${r.kanal === c ? "selected" : ""}>${c}</option>`).join("");
+      const waitLabel = (r.current_step_day === 0 && (r.asama === "yazildi" || r.asama === "mail_gonderildi"))
+        ? `<div class="muted" style="color:#fcd34d; margin-top:2px;">⏳ Kota → ${nextWorkday} 08:30</div>`
+        : "";
+      return `
+        <tr class="${r.is_overdue ? "overdue-row" : ""}">
+          <td title="${escAttr(r.ad + ' <' + (r.email || r.telefon) + '>')}">
+            <b>${esc(r.ad)}</b>
+            <div class="muted">${esc(r.email || r.telefon)}</div>
+          </td>
+          <td title="${escAttr(r.isletme)}"><b>${esc(r.isletme)}</b><div class="muted">${esc(r.rol)}</div></td>
+          <td><select style="width:100%; padding:3px 4px; font-size:11px;" onchange="patchTracking(${r.id}, {channel: this.value})">${chOpts}</select></td>
+          <td>
+            <b>${fmtDate(r.son_mesaj_tarihi)}</b>
+            <div class="muted">${stepBadgeLabel(r.current_step_day)}</div>
+          </td>
+          <td><select style="width:100%; padding:3px 4px; font-size:11px;" onchange="patchTracking(${r.id}, {stage: this.value})">${stageOpts}</select></td>
+          <td>
+            ${r.is_overdue ? `<span class="badge red" style="margin-bottom:2px;">SIRA GELDİ</span><br/>` : ""}
+            <input type="date" style="width:100%; padding:3px 4px; font-size:11px;" value="${dateVal}" onchange="patchTracking(${r.id}, {next_step_at: this.value})" />
+            ${waitLabel}
+          </td>
+          <td>
+            <div class="muted" title="${escAttr(r.account_email)}">${esc(r.account_email || "—")}</div>
+            <button class="btn secondary sm" onclick="editNote(${r.id})">Not</button>
+            <button class="btn red sm" onclick="deleteTracking(${r.id})">Sil</button>
+          </td>
+        </tr>`;
+    }).join("");
+  }
+
+  async function patchTracking(id, body) {
+    try {
+      await api(`/api/tracking/${id}`, {
+        method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+      toast("Takip kaydı güncellendi.");
+      loadDashboard();
+      loadTracking();
+    } catch (e) { toast(e.message, true); }
+  }
+
+  async function editNote(id) {
+    const current = (window._trkNotes && window._trkNotes[id]) || "";
+    const val = prompt("Takip Notu:", current);
+    if (val === null) return;
+    await patchTracking(id, { notes: val });
+  }
+
+  async function deleteTracking(id) {
+    if (!confirm("Bu takip kaydını silmek istiyor musunuz?")) return;
+    await api(`/api/tracking/${id}`, { method: "DELETE" });
+    loadDashboard(); loadTracking();
+  }
+
+  function openManualModal() { document.getElementById("manual-modal").style.display = "flex"; }
+  function closeManualModal() { document.getElementById("manual-modal").style.display = "none"; }
+
+  async function saveManualTracking() {
+    const payload = {
+      contact_name: document.getElementById("m-name").value.trim(),
+      company_name: document.getElementById("m-company").value.trim(),
+      contact_email: document.getElementById("m-email").value.trim(),
+      contact_phone: document.getElementById("m-phone").value.trim(),
+      channel: document.getElementById("m-channel").value,
+      stage: document.getElementById("m-stage").value,
+      next_step_at: document.getElementById("m-next").value || null,
+      notes: document.getElementById("m-notes").value.trim(),
+    };
+    if (!payload.contact_name || !payload.company_name) return toast("Ad ve İşletme zorunlu.", true);
+    await api("/api/tracking", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+    closeManualModal();
+    toast("Manuel kayıt eklendi.");
+    loadDashboard(); loadTracking();
+  }
+
+  // --- DRAFTS QUEUE ---
+  async function loadDrafts() {
+    const status = document.getElementById("draft-status").value;
+    const rows = await api(`/api/drafts?status=${status}`);
+    const box = document.getElementById("drafts-list");
+    if (!rows.length) {
+      box.innerHTML = `<div class="muted">Bu durumda taslak bulunmuyor.</div>`;
+      return;
+    }
+    const accOpts = (selId) =>
+      `<option value="">Otomatik Hesap</option>` +
+      state.accounts.map(a => `<option value="${a.id}" ${a.id === selId ? "selected" : ""}>${esc(a.email)} (${a.sent_today}/${a.daily_limit})</option>`).join("");
+
+    const trNow = new Date(new Date().toLocaleString("en-US", { timeZone: "Europe/Istanbul" }));
+    const nextWd = new Date(trNow);
+    nextWd.setDate(nextWd.getDate() + 1);
+    while (nextWd.getDay() === 0 || nextWd.getDay() === 6) nextWd.setDate(nextWd.getDate() + 1);
+    const nextWdStr = nextWd.toLocaleDateString("tr-TR", { day: "2-digit", month: "2-digit", year: "numeric" });
+
+    box.innerHTML = rows.map(d => `
+      <div class="draft-card" id="draft-${d.id}">
+        <div class="draft-head">
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            ${d.status === "draft" ? `<input type="checkbox" class="draft-chk" value="${d.id}" />` : ""}
+            <span class="badge blue">${d.step_day}. Gün</span>
+            ${d.ab_variant ? `<span class="badge amber">A/B: ${d.ab_variant}</span>` : ""}
+            ${d.status === "draft" && d.step_day === 1 ? `<span class="badge" style="color:#fcd34d;" title="Günlük 25 yeni adres limiti dolduysa yarın 08:30 TR'de gönderilebilir">Plan: ${fmtDate(d.scheduled_for)} / Kota dolduysa ${nextWdStr} 08:30</span>` : ""}
+            <b>${esc(d.contact_name)}</b> — ${esc(d.company_name)}
+            <span class="muted">&lt;${esc(d.to_email)}&gt;</span>
+            ${d.ai_personalized ? `<span class="badge green">AI Kişiselleştirildi</span>` : ""}
+          </div>
+          <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+            <select id="d-acc-${d.id}" ${d.status !== "draft" ? "disabled" : ""}>${accOpts(d.account_id)}</select>
+            ${d.status === "draft" ? `
+              <button class="btn secondary sm" onclick="saveDraft(${d.id})">Kaydet</button>
+              <button class="btn secondary sm" onclick="aiPersonalize(${d.id})">✨ AI Kişiselleştir</button>
+              <button class="btn green sm" onclick="sendOneDraft(${d.id})">Gönder</button>
+              <button class="btn red sm" onclick="deleteDraft(${d.id})">Sil</button>
+            ` : `<span class="badge">${esc(d.status)} ${d.sent_at ? fmtDate(d.sent_at) : ""}</span>`}
+          </div>
+        </div>
+        ${d.error_message ? `<div style="color:#fca5a5; margin-bottom:8px; font-size:12px;">Hata: ${esc(d.error_message)}</div>` : ""}
+        <input id="d-subj-${d.id}" value="${escAttr(d.subject)}" style="width:100%; margin-bottom:8px;" ${d.status !== "draft" ? "readonly" : ""} />
+        <textarea id="d-body-${d.id}" rows="6" style="width:100%;" ${d.status !== "draft" ? "readonly" : ""}>${esc(d.body)}</textarea>
+      </div>
+    `).join("");
+  }
+
+  async function saveDraft(id) {
+    const accVal = document.getElementById("d-acc-" + id).value;
+    await api(`/api/drafts/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        subject: document.getElementById("d-subj-" + id).value,
+        body: document.getElementById("d-body-" + id).value,
+        account_id: accVal ? parseInt(accVal) : null,
+      }),
+    });
+    toast("Taslak kaydedildi.");
+  }
+
+  async function aiPersonalize(id) {
+    try {
+      toast("Gemini ile kişiselleştiriliyor...");
+      const r = await api(`/api/drafts/${id}/ai-personalize`, { method: "POST" });
+      document.getElementById("d-subj-" + id).value = r.subject;
+      document.getElementById("d-body-" + id).value = r.body;
+      toast("Taslak kişiselleştirildi!");
+    } catch (e) { toast(e.message, true); }
+  }
+
+  async function sendOneDraft(id) {
+    await saveDraft(id);
+    try {
+      const r = await api(`/api/drafts/${id}/send`, { method: "POST" });
+      toast(`Gönderildi (${r.account})!`);
+      loadDashboard(); loadDrafts();
+    } catch (e) { toast(e.message, true); }
+  }
+
+  function toggleAllDrafts() {
+    const chks = Array.from(document.querySelectorAll(".draft-chk"));
+    if (!chks.length) return;
+    const allChecked = chks.every(c => c.checked);
+    chks.forEach(c => c.checked = !allChecked);
+    const btn = document.getElementById("btn-draft-select-all");
+    if (btn) btn.textContent = allChecked ? "☐ Tümünü Seç" : "☑ Seçimi Kaldır";
+  }
+
+  let _bulkPollTimer = null;
+
+  async function pollBulkSendStatus() {
+    try {
+      const st = await api("/api/drafts/send-bulk/status");
+      const bar = document.getElementById("bulk-send-bar");
+      if (!st.total && !st.running) {
+        bar.style.display = "none";
+        return;
+      }
+      bar.style.display = "block";
+      const pct = st.total ? Math.round((st.processed / st.total) * 100) : 100;
+      document.getElementById("bulk-send-fill").style.width = pct + "%";
+      document.getElementById("btn-bulk-cancel").style.display = st.running ? "inline-block" : "none";
+      const waitTxt = st.waiting_seconds > 0 ? ` — Sonraki gönderim ${st.waiting_seconds} sn sonra` : "";
+      document.getElementById("bulk-send-text").textContent = st.running
+        ? `Rastgele aralıklı gönderim: ${st.processed} / ${st.total} (%${pct})${waitTxt}`
+        : `Aralıklı gönderim tamamlandı: ${st.sent} gönderildi, ${st.failed} atlandı`;
+      document.getElementById("bulk-send-stats").textContent =
+        `${st.last_sent_info || ""}${st.last_error ? " | Son uyarı: " + st.last_error : ""}`;
+
+      loadDashboard();
+      loadDrafts();
+      if (st.running) {
+        clearTimeout(_bulkPollTimer);
+        _bulkPollTimer = setTimeout(pollBulkSendStatus, 2000);
+      } else {
+        toast(`Toplu gönderim bitti: ${st.sent} gönderildi, ${st.failed} atlandı.`);
+      }
+    } catch (e) {}
+  }
+
+  async function cancelBulkSend() {
+    await api("/api/drafts/send-bulk/cancel", { method: "POST" });
+    toast("Durdurma isteği gönderildi...");
+  }
+
+  async function deleteSelectedDrafts() {
+    const ids = Array.from(document.querySelectorAll(".draft-chk:checked")).map(c => parseInt(c.value));
+    if (!ids.length) return toast("Önce silinecek taslakları seçin.", true);
+    if (!confirm(`Seçili ${ids.length} adet gönderilmemiş taslak silinsin (discard) mi?`)) return;
+    const r = await api("/api/drafts/delete-bulk", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ draft_ids: ids }),
+    });
+    toast(`${r.deleted} taslak silindi.`);
+    loadDashboard(); loadDrafts();
+  }
+
+  async function sendSelectedDrafts() {
+    const ids = Array.from(document.querySelectorAll(".draft-chk:checked")).map(c => parseInt(c.value));
+    if (!ids.length) return toast("Önce gönderilecek taslakları seçin.", true);
+    if (!confirm(`${ids.length} adet taslak rastgele aralıklarla arka planda gönderilsin mi?`)) return;
+    const r = await api("/api/drafts/send-bulk", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ draft_ids: ids }),
+    });
+    if (r.already_running) toast("Devam eden bir aralıklı gönderim var; ilerleme çubuğundan takip edebilirsiniz.");
+    pollBulkSendStatus();
+  }
+
+  async function deleteDraft(id) {
+    await api(`/api/drafts/${id}`, { method: "DELETE" });
+    loadDashboard(); loadDrafts();
+  }
+
+  async function generateDueDrafts() {
+    const r = await api("/api/drafts/generate-due", { method: "POST" });
+    toast(`+${r.drafts_created} takip taslağı oluşturuldu, ${r.archived_count} kayıt arşivlendi.`);
+    loadDashboard(); loadDrafts(); loadTracking();
+  }
+
+  // --- UNIFIED INBOX ---
+  async function loadInbox() {
+    const tab = document.getElementById("inbox-tab").value;
+    const acc = document.getElementById("inbox-account").value;
+    const q = encodeURIComponent(document.getElementById("inbox-q").value || "");
+    const rows = await api(`/api/inbox?tab=${tab}&q=${q}${acc ? "&account_id=" + acc : ""}`);
+    state.inboxMessages = rows;
+    const box = document.getElementById("inbox-list");
+    if (!rows.length) {
+      box.innerHTML = `<div style="padding:14px" class="muted">Mesaj bulunamadı. Hesap bağlayıp "Senkronize Et" butonuna basın.</div>`;
+      return;
+    }
+    box.innerHTML = rows.map(m => `
+      <div class="list-item ${m.is_read ? "" : "unread"} ${m.id === state.selectedInboxId ? "selected" : ""}" data-msg-id="${m.id}" onclick="openInboxMsg(${m.id})">
+        <div style="display:flex; justify-content:space-between; gap:6px;">
+          <b>${esc(m.from_name || m.from_email)}</b>
+          <span class="muted">${fmtDate(m.received_at)}</span>
+        </div>
+        <div style="font-size:12px; margin:2px 0;">${esc(m.subject)}</div>
+        <div class="muted">${esc((m.snippet || "").slice(0, 90))}</div>
+        <div style="margin-top:4px; display:flex; gap:5px; flex-wrap:wrap;">
+          <span class="badge">${esc(m.account_email)}</span>
+          ${m.is_campaign_reply ? `<span class="badge green">Kampanya Yanıtı</span>` : ""}
+          ${m.is_bounce ? `<span class="badge red">Bounce</span>` : ""}
+          ${m.is_auto_reply ? `<span class="badge amber">Otomatik Yanıt</span>` : ""}
+        </div>
+      </div>
+    `).join("");
+  }
+
+  async function openInboxMsg(id) {
+    state.selectedInboxId = id;
+    const m = state.inboxMessages.find(x => x.id === id);
+    if (!m) return;
+    m.is_read = true;
+    document.querySelectorAll("#inbox-list .list-item").forEach(el => {
+      const mid = parseInt(el.getAttribute("data-msg-id") || "0");
+      el.classList.toggle("selected", mid === id);
+      if (mid === id) el.classList.remove("unread");
+    });
+    api(`/api/inbox/${id}/mark-read`, { method: "POST" }).catch(() => {});
+    document.getElementById("inbox-reader").innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:10px; margin-bottom:10px; border-bottom:1px solid var(--border); padding-bottom:10px;">
+        <div style="min-width:0;">
+          <h3 style="margin:0 0 4px 0; overflow-wrap:anywhere;">${esc(m.subject)}</h3>
+          <div class="muted" style="overflow-wrap:anywhere;"><b>Kimden:</b> ${esc(m.from_name)} &lt;${esc(m.from_email)}&gt; | <b>Hesap:</b> ${esc(m.account_email)} | ${fmtDate(m.received_at)}</div>
+        </div>
+        <button class="btn red sm" style="flex-shrink:0;" onclick="discardInboxMsg(${m.id})">✕ Sil / Gizle</button>
+      </div>
+      <pre style="white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; font-family:inherit; background:var(--bg); padding:12px; border-radius:8px; max-height:260px; overflow-y:auto;">${esc(m.body_text || m.snippet)}</pre>
+      <div style="margin-top:12px;">
+        <label class="muted">Doğrudan Yanıtla (${esc(m.account_email)} üzerinden aynı thread'e gider):</label>
+        <textarea id="reply-body" rows="4" style="width:100%; margin:6px 0;" placeholder="Yanıtınızı yazın..."></textarea>
+        <div style="display:flex; gap:8px;">
+          <button class="btn green sm" onclick="sendInboxReply(${m.id})">Yanıtı Gönder</button>
+          <button class="btn secondary sm" onclick="document.getElementById('reply-body').value=''">Yanıtı Temizle (Discard)</button>
+        </div>
+      </div>
+    `;
+    loadDashboard();
+  }
+
+  async function discardInboxMsg(id) {
+    await api(`/api/inbox/${id}`, { method: "DELETE" });
+    state.selectedInboxId = null;
+    document.getElementById("inbox-reader").innerHTML = `<div class="muted">Mesaj gizlendi. Okumak için soldan başka bir mesaj seçin.</div>`;
+    toast("Mesaj gelen kutusundan kaldırıldı.");
+    loadDashboard(); loadInbox();
+  }
+
+  async function sendInboxReply(id) {
+    const body = document.getElementById("reply-body").value.trim();
+    if (!body) return toast("Yanıt metni boş olamaz.", true);
+    try {
+      await api(`/api/inbox/${id}/reply`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ body }),
+      });
+      toast("Yanıt gönderildi!");
+      document.getElementById("reply-body").value = "";
+      loadInbox();
+    } catch (e) { toast(e.message, true); }
+  }
+
+  async function syncAllInboxes() {
+    toast("5 hesap senkronize ediliyor...");
+    const r = await api("/api/inbox/sync-all", { method: "POST" });
+    toast(`Senkron tamamlandı (${r.results.length} hesap).`);
+    loadDashboard(); loadInbox();
+  }
+
+  // --- LEADS EXPLORER & IMPORTER ---
+  async function uploadLeadFile() {
+    const inp = document.getElementById("lead-file");
+    if (!inp.files.length) return toast("Önce CSV veya XLSX dosyası seçin.", true);
+    const fd = new FormData();
+    fd.append("file", inp.files[0]);
+    fd.append("exclude_generic_emails", document.getElementById("exclude-generic").checked ? "true" : "false");
+    const r = await api("/api/leads/import", { method: "POST", body: fd });
+    toast(`İçe aktarıldı: +${r.imported} kişi (Genel atlandı: ${r.skipped_generic}, Tekrar: ${r.skipped_duplicate})`);
+    loadDashboard(); await loadLeadFilterOptions(); loadLeads();
+  }
+
+  async function importPresetFiles() {
+    const r = await api("/api/leads/import-preset", { method: "POST" });
+    const tot = r.results.reduce((s, x) => s + (x.imported || 0), 0);
+    toast(`Hazır dosyalar yüklendi: +${tot} yeni karar verici eklendi.`);
+    loadDashboard(); await loadLeadFilterOptions(); loadLeads();
+  }
+
+  async function loadLeadFilterOptions() {
+    const opts = await api("/api/leads/filter-options");
+    const fillSel = (id, list) => {
+      const sel = document.getElementById(id);
+      const cur = sel.value;
+      sel.innerHTML = `<option value="">Tümü</option>` + list.map(x =>
+        `<option value="${escAttr(x.value)}">${esc(x.value)} (${x.count})</option>`
+      ).join("");
+      if (cur) sel.value = cur;
+    };
+    fillSel("flt-city", opts.cities || []);
+    fillSel("flt-sector", opts.sectors || []);
+    fillSel("flt-role", opts.roles || []);
+    fillSel("flt-cloud", opts.cloud_mails || []);
+  }
+
+  let leadPage = 0;
+  let leadTotalMatched = 0;
+
+  function changeLeadPage(delta) {
+    const pageSize = parseInt(document.getElementById("lead-page-size").value || "200");
+    const maxPage = Math.max(0, Math.ceil(leadTotalMatched / pageSize) - 1);
+    const next = Math.max(0, Math.min(maxPage, leadPage + delta));
+    if (next !== leadPage) {
+      leadPage = next;
+      loadLeads(false);
+    }
+  }
+
+  function onLeadTextFilter(inp) {
+    const v = (inp.value || "").trim();
+    if (v.length === 0 || v.length >= 3) {
+      leadPage = 0;
+      loadLeads();
+    }
+  }
+
+  function resetLeadFilters() {
+    leadPage = 0;
+    document.getElementById("flt-score").value = "all";
+    document.getElementById("flt-name").value = "";
+    document.getElementById("flt-company").value = "";
+    document.getElementById("flt-role").value = "";
+    document.getElementById("flt-email-type").value = "personal";
+    document.getElementById("flt-mv").value = "all";
+    document.getElementById("flt-city").value = "";
+    document.getElementById("flt-sector").value = "";
+    document.getElementById("flt-cloud").value = "";
+    document.getElementById("flt-enrolled").value = "not_enrolled";
+    loadLeads();
+  }
+
+  function mvBadge(status, sub) {
+    const title = sub ? ` title="${escAttr(sub)}"` : "";
+    if (status === "ok") return `<span class="badge green"${title}>✓ OK</span>`;
+    if (status === "catch_all") return `<span class="badge amber"${title}>~ Catch</span>`;
+    if (status === "invalid" || status === "disposable") return `<span class="badge red"${title}>✕ İptal</span>`;
+    if (status === "unknown") return `<span class="badge"${title}>? Bilinm.</span>`;
+    return `<span class="muted">—</span>`;
+  }
+
+  let _mvPollTimer = null;
+
+  async function pollMvJobStatus() {
+    try {
+      const st = await api("/api/leads/verify-mv/status");
+      const bar = document.getElementById("mv-progress-bar");
+      if (!st.total_selected && !st.running) {
+        bar.style.display = "none";
+        return;
+      }
+      bar.style.display = "block";
+      const pct = st.total_selected ? Math.round((st.processed / st.total_selected) * 100) : 100;
+      document.getElementById("mv-progress-fill").style.width = pct + "%";
+      const sc = st.status_counts || {};
+      document.getElementById("mv-progress-text").textContent = st.running
+        ? `MillionVerifier doğrulanıyor (8x paralel): ${st.processed} / ${st.total_selected} (%${pct})`
+        : `MillionVerifier tamamlandı: ${st.processed} / ${st.total_selected}`;
+      document.getElementById("mv-progress-stats").textContent =
+        `OK: ${sc.ok || 0} | Catch-All: ${sc.catch_all || 0} | Geçersiz: ${(sc.invalid || 0) + (sc.disposable || 0)} | Bilinm: ${sc.unknown || 0} | API: ${st.checked_via_api} | Cache: ${st.served_from_cache}`;
+
+      loadLeads(false);
+      if (st.running) {
+        clearTimeout(_mvPollTimer);
+        _mvPollTimer = setTimeout(pollMvJobStatus, 1500);
+      } else {
+        toast(`MV Doğrulama bitti! OK: ${sc.ok || 0}, Catch-All: ${sc.catch_all || 0}, Geçersiz: ${(sc.invalid || 0) + (sc.disposable || 0)}`);
+      }
+    } catch (e) {}
+  }
+
+  async function verifySelectedLeadsMv() {
+    const ids = Array.from(document.querySelectorAll(".lead-chk:checked")).map(c => parseInt(c.value));
+    if (!ids.length) return toast("Önce doğrulanacak kişileri seçin (her e-posta yalnızca 1 kez doğrulanır).", true);
+    try {
+      const r = await api("/api/leads/verify-mv", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lead_ids: ids, max_api_calls: 500 }),
+      });
+      if (r.already_running) toast("Devam eden bir MV doğrulama işi var; ilerleme çubuğundan takip edebilirsiniz.");
+      pollMvJobStatus();
+    } catch (e) { toast(e.message, true); }
+  }
+
+  async function loadLeads(resetPage = true) {
+    if (resetPage) leadPage = 0;
+    const pageSize = parseInt(document.getElementById("lead-page-size").value || "200");
+    const offset = leadPage * pageSize;
+    const scoreBand = encodeURIComponent(document.getElementById("flt-score").value || "all");
+    const nameRaw = (document.getElementById("flt-name").value || "").trim();
+    const compRaw = (document.getElementById("flt-company").value || "").trim();
+    const nameQ = encodeURIComponent(nameRaw.length >= 3 ? nameRaw : "");
+    const compQ = encodeURIComponent(compRaw.length >= 3 ? compRaw : "");
+    const role = encodeURIComponent(document.getElementById("flt-role").value || "");
+    const etype = encodeURIComponent(document.getElementById("flt-email-type").value || "all");
+    const mv = encodeURIComponent(document.getElementById("flt-mv").value || "all");
+    const city = encodeURIComponent(document.getElementById("flt-city").value || "");
+    const sector = encodeURIComponent(document.getElementById("flt-sector").value || "");
+    const cloud = encodeURIComponent(document.getElementById("flt-cloud").value || "");
+    const enr = encodeURIComponent(document.getElementById("flt-enrolled").value || "all");
+
+    const res = await api(
+      `/api/leads?score_band=${scoreBand}&name_q=${nameQ}&company_q=${compQ}&role=${role}&email_type=${etype}&mv_status=${mv}&city=${city}&sector=${sector}&cloud_mail=${cloud}&enrolled=${enr}&limit=${pageSize}&offset=${offset}`
+    );
+    leadTotalMatched = res.total_matched;
+    const totalPages = Math.max(1, Math.ceil(leadTotalMatched / pageSize));
+    const startIdx = leadTotalMatched ? offset + 1 : 0;
+    const endIdx = Math.min(offset + res.items.length, leadTotalMatched);
+    document.getElementById("leads-count-label").textContent = `Toplam ${leadTotalMatched} kişi (${startIdx}–${endIdx} arası gösteriliyor)`;
+    document.getElementById("lead-page-info").textContent = `Sayfa ${leadPage + 1} / ${totalPages}`;
+    document.getElementById("btn-lead-prev").disabled = leadPage <= 0;
+    document.getElementById("btn-lead-next").disabled = (leadPage + 1) >= totalPages;
+    document.getElementById("lead-check-all").checked = false;
+    const tb = document.getElementById("leads-tbody");
+    if (!res.items.length) {
+      tb.innerHTML = `<tr><td colspan="11" class="muted">Seçilen filtrelere uyan kayıt bulunamadı.</td></tr>`;
+      return;
+    }
+    document.getElementById("btn-lead-archive").textContent = (enr === "archived") ? "Arşivden Çıkar" : "Arşivle";
+    window._leadsById = {};
+    tb.innerHTML = res.items.map(l => {
+      window._leadsById[l.id] = l;
+      const statusBadge = l.is_archived ? `<span class="badge amber">Arşiv</span>` : (l.is_enrolled ? `<span class="badge green">Sekansta</span>` : `<span class="badge">Hazır</span>`);
+      return `
+      <tr>
+        <td><input type="checkbox" class="lead-chk" value="${l.id}" /></td>
+        <td>${statusBadge}</td>
+        <td><span class="badge ${l.score >= 80 ? "green" : (l.score >= 60 ? "blue" : "")}">${l.score}</span></td>
+        <td title="${escAttr(l.full_name)}"><b>${esc(l.full_name)}</b></td>
+        <td title="${escAttr(l.company_name)}">${esc(l.company_name)}</td>
+        <td class="muted" title="${escAttr(l.role)}">${esc(l.role)}</td>
+        <td title="${escAttr(l.email)}">${esc(l.email)}</td>
+        <td>${mvBadge(l.mv_status, l.mv_subresult)}</td>
+        <td class="muted" title="${escAttr(l.city)}">${esc(l.city)}</td>
+        <td class="muted" title="${escAttr(l.sector)}">${esc(l.sector)}</td>
+        <td><button class="btn secondary sm" style="padding:2px 7px; font-size:11px;" onclick="openLeadDetail(${l.id})">Detay</button></td>
+      </tr>
+    `;
+    }).join("");
+  }
+
+  function openLeadDetail(id) {
+    const l = (window._leadsById && window._leadsById[id]) || null;
+    if (!l) return;
+    document.getElementById("ld-title").textContent = `${l.full_name || "(Yetkili)"} — ${l.company_name || ""}`;
+    document.getElementById("ld-subtitle").textContent = `${l.role || "Rol belirtilmemiş"} | Puan: ${l.score} | Kaynak: ${l.source_file || "—"}`;
+    const linkOrDash = (url) => {
+      if (!url) return "—";
+      const href = url.startsWith("http") ? url : "https://" + url;
+      return `<a href="${escAttr(href)}" target="_blank" rel="noopener" style="color:#60a5fa; word-break:break-all;">${esc(url)}</a>`;
+    };
+    document.getElementById("ld-body").innerHTML = `
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px; font-size:13px; margin-bottom:12px;">
+        <div class="card" style="margin:0; background:var(--panel-2); padding:10px 12px;">
+          <div class="muted">E-posta &amp; Tip</div>
+          <div><b>${esc(l.email || "—")}</b></div>
+          <div class="muted" style="margin-top:4px;">${esc(l.email_type || "—")}</div>
+        </div>
+        <div class="card" style="margin:0; background:var(--panel-2); padding:10px 12px;">
+          <div class="muted">MillionVerifier Doğrulama</div>
+          <div style="margin-top:2px;">${mvBadge(l.mv_status, l.mv_subresult)} <span class="muted">${esc(l.mv_subresult || "")}</span></div>
+          <div class="muted" style="margin-top:4px;">Tarih: ${fmtDate(l.mv_verified_at)}</div>
+        </div>
+        <div class="card" style="margin:0; background:var(--panel-2); padding:10px 12px;">
+          <div class="muted">Telefon / WhatsApp</div>
+          <div><b>${esc(l.phone || "—")}</b></div>
+        </div>
+        <div class="card" style="margin:0; background:var(--panel-2); padding:10px 12px;">
+          <div class="muted">Şehir &amp; Sektör</div>
+          <div><b>${esc(l.city || "—")}</b></div>
+          <div class="muted">${esc(l.sector || "—")}</div>
+        </div>
+        <div class="card" style="margin:0; background:var(--panel-2); padding:10px 12px;">
+          <div class="muted">Web Sitesi &amp; Bulut Mail (MX)</div>
+          <div>${linkOrDash(l.website)}</div>
+          <div class="muted" style="margin-top:4px;">Bulut Mail: <b>${esc(l.cloud_mail || "—")}</b></div>
+        </div>
+        <div class="card" style="margin:0; background:var(--panel-2); padding:10px 12px;">
+          <div class="muted">LinkedIn Profili</div>
+          <div>${linkOrDash(l.linkedin_url)}</div>
+        </div>
+      </div>
+      <div class="card" style="margin:0; background:var(--panel-2); padding:12px;">
+        <div class="muted" style="margin-bottom:4px;">Excel Önemli Notlar / Puan Açıklaması</div>
+        <div style="white-space:pre-wrap; word-break:break-word; font-size:13px;">${esc(l.notes || "Not bulunmuyor.")}</div>
+      </div>
+    `;
+    document.getElementById("lead-detail-modal").style.display = "flex";
+  }
+
+  function closeLeadDetailModal() {
+    document.getElementById("lead-detail-modal").style.display = "none";
+  }
+
+  async function archiveSelectedLeads() {
+    const ids = Array.from(document.querySelectorAll(".lead-chk:checked")).map(c => parseInt(c.value));
+    if (!ids.length) return toast("Önce en az 1 karar verici seçin.", true);
+    const viewingArchived = document.getElementById("flt-enrolled").value === "archived";
+    const r = await api("/api/leads/archive", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ lead_ids: ids, archive: !viewingArchived }),
+    });
+    toast(viewingArchived ? `${r.updated} kişi arşivden çıkarıldı.` : `${r.updated} kişi arşivlendi.`);
+    loadDashboard(); loadLeads(false);
+  }
+
+  async function deleteSelectedLeads() {
+    const ids = Array.from(document.querySelectorAll(".lead-chk:checked")).map(c => parseInt(c.value));
+    if (!ids.length) return toast("Önce silinecek karar vericileri seçin.", true);
+    if (!confirm(`Seçili ${ids.length} karar verici kalıcı olarak silinsin mi?`)) return;
+    const r = await api("/api/leads/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ lead_ids: ids }),
+    });
+    toast(`${r.deleted} kişi silindi.`);
+    loadDashboard(); loadLeadFilterOptions(); loadLeads(false);
+  }
+
+  function toggleAllLeads(checked) {
+    document.querySelectorAll(".lead-chk:not(:disabled)").forEach(c => c.checked = checked);
+  }
+
+  async function enrollSelectedLeads() {
+    const ids = Array.from(document.querySelectorAll(".lead-chk:checked")).map(c => parseInt(c.value));
+    if (!ids.length) return toast("Önce en az 1 karar verici seçin.", true);
+    const sec = document.getElementById("enroll-sector").value || null;
+    const accVal = document.getElementById("enroll-account").value;
+    const r = await api("/api/leads/enroll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ lead_ids: ids, sector_key: sec, account_id: accVal ? parseInt(accVal) : null }),
+    });
+    toast(`${r.created_campaigns} kişi sekansa alındı ve ${r.created_drafts} adet 1. Gün taslağı oluşturuldu!`);
+    loadDashboard(); loadLeads();
+  }
+
+  // --- TEMPLATES & A/B TESTS ---
+  async function loadTemplates() {
+    state.templates = await api("/api/templates");
+    const sel = document.getElementById("tpl-sector");
+    const seen = new Map();
+    state.templates.forEach(t => { if (!seen.has(t.sector_key)) seen.set(t.sector_key, t.sector_label); });
+    const prev = sel.value;
+    sel.innerHTML = Array.from(seen.entries()).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("");
+    if (prev && seen.has(prev)) sel.value = prev;
+    renderSelectedTemplate();
+    loadAbTests();
+  }
+
+  function prefillAbFromCurrent() {
+    const sk = document.getElementById("tpl-sector").value || "genel";
+    const t1 = state.templates.find(t => t.sector_key === sk && t.step_day === 1) || state.templates.find(t => t.step_day === 1);
+    if (!t1) return;
+    document.getElementById("ab-subj-a").value = t1.subject;
+    document.getElementById("ab-body-a").value = t1.body;
+    document.getElementById("ab-subj-b").value = t1.subject;
+    document.getElementById("ab-body-b").value = t1.body;
+    toast("Mevcut 1. Gün şablonu A ve B alanlarına kopyalandı; B'de test etmek istediğiniz değişikliği yapabilirsiniz.");
+  }
+
+  async function loadAbTests() {
+    const tests = await api("/api/ab-tests");
+    const tb = document.getElementById("ab-tests-tbody");
+    if (!tb) return;
+    if (!tests.length) {
+      tb.innerHTML = `<tr><td colspan="7" class="muted">Henüz A/B testi oluşturulmadı.</td></tr>`;
+      return;
+    }
+    tb.innerHTML = tests.map(t => {
+      const stBadge = t.status === "active" ? `<span class="badge green">Aktif</span>` : (t.status === "completed" ? `<span class="badge blue">Tamamlandı</span>` : `<span class="badge amber">Duraklatıldı</span>`);
+      const a = t.stats.A, b = t.stats.B;
+      return `
+        <tr>
+          <td><b>${esc(t.name)}</b></td>
+          <td class="muted">${esc(t.sector_key)}</td>
+          <td><b>${t.total_sent} / ${t.target_total_sends}</b></td>
+          <td>${a.sent} gönd. / ${a.replied} cevap (%${a.reply_rate_pct})</td>
+          <td>${b.sent} gönd. / ${b.replied} cevap (%${b.reply_rate_pct})</td>
+          <td>${stBadge}</td>
+          <td>
+            ${t.status === "active"
+              ? `<button class="btn secondary sm" onclick="patchAbTest(${t.id}, 'paused')">Duraklat</button>`
+              : (t.status === "paused" ? `<button class="btn green sm" onclick="patchAbTest(${t.id}, 'active')">Devam Et</button>` : "")}
+            <button class="btn red sm" onclick="deleteAbTest(${t.id})">Sil</button>
+          </td>
+        </tr>`;
+    }).join("");
+  }
+
+  async function createAbTest() {
+    const payload = {
+      name: document.getElementById("ab-name").value.trim() || "1. Gün A/B Testi",
+      sector_key: document.getElementById("ab-sector").value,
+      target_total_sends: parseInt(document.getElementById("ab-target").value || "100"),
+      subject_a: document.getElementById("ab-subj-a").value.trim(),
+      body_a: document.getElementById("ab-body-a").value.trim(),
+      subject_b: document.getElementById("ab-subj-b").value.trim(),
+      body_b: document.getElementById("ab-body-b").value.trim(),
+    };
+    if (!payload.subject_a || !payload.body_a || !payload.subject_b || !payload.body_b) {
+      return toast("Varyant A ve Varyant B konu/gövde alanlarını doldurun.", true);
+    }
+    await api("/api/ab-tests", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+    });
+    toast(`A/B testi başlatıldı (${payload.target_total_sends} e-posta hedefi).`);
+    loadAbTests();
+  }
+
+  async function patchAbTest(id, status) {
+    await api(`/api/ab-tests/${id}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status }),
+    });
+    loadAbTests();
+  }
+
+  async function deleteAbTest(id) {
+    if (!confirm("Bu A/B testini silmek istiyor musunuz?")) return;
+    await api(`/api/ab-tests/${id}`, { method: "DELETE" });
+    loadAbTests();
+  }
+
+  async function applyAbWinner(testId, variant) {
+    if (!confirm(`Varyant ${variant} varsayılan 1. Gün şablonu olarak kaydedilsin mi?`)) return;
+    const r = await api(`/api/ab-tests/${testId}/apply-winner`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ variant }),
+    });
+    toast(`Varyant ${variant} varsayılan şablon yapıldı (${r.updated_templates} şablon güncellendi)!`);
+    loadReports();
+  }
+
+  function renderSelectedTemplate() {
+    const sk = document.getElementById("tpl-sector").value;
+    const day = parseInt(document.getElementById("tpl-day").value);
+    const tpl = state.templates.find(t => t.sector_key === sk && t.step_day === day);
+    document.getElementById("tpl-subject").value = tpl ? tpl.subject : "";
+    document.getElementById("tpl-body").value = tpl ? tpl.body : "";
+  }
+
+  async function saveTemplate() {
+    const sel = document.getElementById("tpl-sector");
+    const sk = sel.value;
+    const label = sel.options[sel.selectedIndex]?.text || sk;
+    const day = parseInt(document.getElementById("tpl-day").value);
+    await api("/api/templates", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sector_key: sk,
+        sector_label: label,
+        step_day: day,
+        subject: document.getElementById("tpl-subject").value,
+        body: document.getElementById("tpl-body").value,
+      }),
+    });
+    toast("Şablon kaydedildi.");
+    loadTemplates();
+  }
+
+  function copyVar(v) {
+    navigator.clipboard?.writeText(v);
+    toast(`Kopyalandı: ${v}`);
+  }
+
+  // --- ACCOUNTS & SETTINGS ---
+  async function loadAccounts() {
+    state.accounts = await api("/api/accounts");
+    const tb = document.getElementById("accounts-tbody");
+    const inboxSel = document.getElementById("inbox-account");
+    const enrSel = document.getElementById("enroll-account");
+    const trkAccSel = document.getElementById("trk-flt-acc");
+    inboxSel.innerHTML = `<option value="">Tüm Hesaplar</option>` + state.accounts.map(a => `<option value="${a.id}">${esc(a.email)}</option>`).join("");
+    enrSel.innerHTML = `<option value="">Gönderici Hesap: Otomatik Dağıt (5 Hesap)</option>` + state.accounts.map(a => `<option value="${a.id}">${esc(a.email)} (${a.sent_today}/${a.daily_limit})</option>`).join("");
+    if (trkAccSel) {
+      const prevAcc = trkAccSel.value;
+      trkAccSel.innerHTML = `<option value="">Tüm Hesaplar</option>` + state.accounts.map(a => `<option value="${a.id}">${esc(a.email)}</option>`).join("");
+      if (prevAcc) trkAccSel.value = prevAcc;
+    }
+
+    if (!state.accounts.length) {
+      tb.innerHTML = `<tr><td colspan="6" class="muted">Henüz bağlı e-posta hesabı yok. Aşağıdan 5 baret.ai hesabınızı bağlayabilirsiniz.</td></tr>`;
+      return;
+    }
+    tb.innerHTML = state.accounts.map(a => `
+      <tr>
+        <td><b>${esc(a.email)}</b><div class="muted">${esc(a.display_name)}</div></td>
+        <td><span class="badge blue">${a.provider === "gmail_oauth" ? "Gmail OAuth2" : "SMTP/IMAP"}</span></td>
+        <td>
+          <b>${a.sent_today}</b> /
+          <input type="number" value="${a.daily_limit}" style="width:70px" onchange="patchAccount(${a.id}, {daily_limit: parseInt(this.value)})" />
+        </td>
+        <td><input type="checkbox" ${a.is_active ? "checked" : ""} onchange="patchAccount(${a.id}, {is_active: this.checked})" /></td>
+        <td class="muted">${esc(a.status_message)}</td>
+        <td>
+          <button class="btn secondary sm" onclick="syncOneAccount(${a.id})">Senkron</button>
+          <button class="btn red sm" onclick="deleteAccount(${a.id})">Sil</button>
+        </td>
+      </tr>
+    `).join("");
+  }
+
+  async function patchAccount(id, body) {
+    await api(`/api/accounts/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    toast("Hesap güncellendi.");
+    loadDashboard(); loadAccounts();
+  }
+
+  async function deleteAccount(id) {
+    if (!confirm("Bu hesabı kaldırmak istiyor musunuz?")) return;
+    await api(`/api/accounts/${id}`, { method: "DELETE" });
+    loadDashboard(); loadAccounts();
+  }
+
+  async function syncOneAccount(id) {
+    const r = await api(`/api/accounts/${id}/sync`, { method: "POST" });
+    toast(r.ok ? `Senkron tamamlandı (+${r.new_messages} yeni)` : `Hata: ${r.error}`, !r.ok);
+    loadAccounts(); loadDashboard();
+  }
+
+  async function loadSettings() {
+    const s = await api("/api/settings");
+    document.getElementById("set-google-client-id").value = s.google_client_id || "";
+    document.getElementById("set-google-client-secret").value = s.google_client_secret || "";
+    document.getElementById("set-daily-limit").value = s.default_daily_limit || "20";
+    document.getElementById("set-daily-new-limit").value = s.daily_new_leads_limit || "5";
+    updateNewLimitHint();
+    document.getElementById("smtp-limit").value = s.default_daily_limit || "20";
+    document.getElementById("set-bh-start").value = s.business_hours_start || "08:30";
+    document.getElementById("set-bh-end").value = s.business_hours_end || "17:30";
+    document.getElementById("set-bh-enabled").checked = s.business_hours_enabled === "true";
+    document.getElementById("set-jitter-min").value = s.min_jitter_seconds || "180";
+    document.getElementById("set-jitter-max").value = s.max_jitter_seconds || "420";
+    document.getElementById("set-archive-days").value = s.archive_after_day12_days || "3";
+    document.getElementById("set-optout").value = s.opt_out_footer || "";
+    document.getElementById("set-mv-key").value = s.millionverifier_api_key || "";
+  }
+
+  async function saveMvKey() {
+    await api("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ values: { millionverifier_api_key: document.getElementById("set-mv-key").value.trim() } }),
+    });
+    toast("MillionVerifier API anahtarı kaydedildi.");
+  }
+
+  async function checkMvCredits() {
+    try {
+      const r = await api("/api/mv/credits");
+      document.getElementById("mv-credits-label").textContent = `Kalan Kredi: ${r.credits ?? JSON.stringify(r)}`;
+    } catch (e) { toast(e.message, true); }
+  }
+
+  // --- REPORTS TAB ---
+  async function loadReports() {
+    const r = await api("/api/reports/overview");
+    const s = r.summary;
+    const kpiCard = (title, val, sub, color = "var(--text)") => `
+      <div class="card" style="margin:0; background:var(--panel-2);">
+        <div class="muted">${title}</div>
+        <div style="font-size:24px; font-weight:700; color:${color}; margin:4px 0;">${val}</div>
+        <div class="muted">${sub}</div>
+      </div>`;
+    document.getElementById("rep-kpis").innerHTML =
+      kpiCard("Toplam Gönderilen E-posta", s.total_sent, `${s.total_contacted_people} tekil kişiye ulaşıldı`) +
+      kpiCard("Cevap Gelen", s.total_replied, `Cevap Oranı: %${s.reply_rate_pct}`, "var(--green)") +
+      kpiCard("Bounce (Teslim Edilemeyen)", s.total_bounced, `Bounce Oranı: %${s.bounce_rate_pct}`, s.bounce_rate_pct > 3 ? "var(--red)" : "var(--text)") +
+      kpiCard("Aktif Takip / Arşiv", `${s.active_campaigns} / ${s.archived_campaigns}`, `Onay bekleyen taslak: ${s.pending_drafts}`) +
+      kpiCard("Lead Havuzu", s.total_leads, `Sekansa alınan: ${s.enrolled_leads}`);
+
+    const maxSt = Math.max(1, ...r.stages.map(x => x.count));
+    document.getElementById("rep-stages").innerHTML = r.stages.map(st => {
+      const pct = Math.round((st.count / maxSt) * 100);
+      return `
+        <div style="margin-bottom:9px;">
+          <div style="display:flex; justify-content:space-between; font-size:13px; margin-bottom:3px;">
+            <span>${STAGE_LABELS[st.stage] || st.stage}</span><b>${st.count}</b>
+          </div>
+          <div style="height:8px; background:var(--bg); border-radius:4px; overflow:hidden;">
+            <div style="height:100%; width:${pct}%; background:var(--accent);"></div>
+          </div>
+        </div>`;
+    }).join("");
+
+    const mv = r.mv_breakdown;
+    document.getElementById("rep-mv").innerHTML = `
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+        <div class="kpi success">✓ OK (Geçerli): <b>${mv.ok}</b></div>
+        <div class="kpi" style="border-color:rgba(245,158,11,.45); color:#fcd34d;">~ Catch-All: <b>${mv.catch_all}</b></div>
+        <div class="kpi danger">✕ Geçersiz: <b>${mv.invalid}</b></div>
+        <div class="kpi">Doğrulanmadı: <b>${mv.unverified}</b></div>
+      </div>
+      <div class="muted" style="margin-top:10px;">Kalıcı önbellekteki toplam benzersiz doğrulanmış e-posta: <b>${mv.permanent_cache_total}</b></div>
+    `;
+
+    document.getElementById("rep-accounts-tbody").innerHTML = r.by_account.length
+      ? r.by_account.map(a => `
+          <tr>
+            <td><b>${esc(a.email)}</b></td>
+            <td>${a.is_active ? `<span class="badge green">Aktif</span>` : `<span class="badge">Pasif</span>`}</td>
+            <td>${a.sent_today} / ${a.daily_limit}</td>
+            <td><b>${a.total_sent}</b></td>
+            <td>${a.replies}</td>
+            <td><b>%${a.reply_rate_pct}</b></td>
+            <td>${a.bounces}</td>
+          </tr>`).join("")
+      : `<tr><td colspan="7" class="muted">Henüz bağlı hesap yok.</td></tr>`;
+
+    document.getElementById("rep-steps").innerHTML = r.by_step.map(st =>
+      `<div class="kpi">${st.step_day}. Gün Gönderilen: <b>${st.sent}</b></div>`
+    ).join("");
+
+    document.getElementById("rep-sectors-tbody").innerHTML = r.by_sector.length
+      ? r.by_sector.map(sc => `
+          <tr>
+            <td><b>${esc(sc.sector_key)}</b></td>
+            <td>${sc.total}</td><td>${sc.replied}</td><td>${sc.meetings}</td><td>${sc.trials}</td><td>${sc.paid}</td>
+          </tr>`).join("")
+      : `<tr><td colspan="6" class="muted">Henüz sekansa alınmış kayıt yok.</td></tr>`;
+
+    document.getElementById("rep-daily-tbody").innerHTML = r.daily_trend.slice().reverse().map(d => `
+      <tr><td>${d.date}</td><td><b>${d.sent}</b></td><td>${d.replies}</td></tr>
+    `).join("");
+
+    const abBox = document.getElementById("rep-ab-tests");
+    if (!r.ab_tests || !r.ab_tests.length) {
+      abBox.innerHTML = `<div class="muted">Henüz A/B testi yok. "5. Şablonlar" sekmesinden 1. Gün A/B testi oluşturabilirsiniz.</div>`;
+    } else {
+      abBox.innerHTML = r.ab_tests.map(t => {
+        const a = t.stats.A, b = t.stats.B;
+        const winBadge = t.winner ? `<span class="badge green">Önde: Varyant ${t.winner}</span>` : `<span class="muted">Karşılaştırma için min. 10 gönderim önerilir</span>`;
+        return `
+          <div class="draft-card">
+            <div class="draft-head">
+              <div>
+                <b>${esc(t.name)}</b> <span class="badge">${esc(t.sector_key)}</span>
+                <span class="badge ${t.status === "active" ? "green" : "blue"}">${esc(t.status)} (${t.total_sent}/${t.target_total_sends})</span>
+                ${winBadge}
+              </div>
+              <div style="display:flex; gap:6px;">
+                <button class="btn secondary sm" onclick="applyAbWinner(${t.id}, 'A')">A'yı Varsayılan Yap</button>
+                <button class="btn secondary sm" onclick="applyAbWinner(${t.id}, 'B')">B'yi Varsayılan Yap</button>
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="card" style="margin:0; background:var(--bg);">
+                <b>Varyant A</b> — <span class="muted">${esc(t.subject_a)}</span>
+                <div style="margin-top:6px;">Gönderilen: <b>${a.sent}</b> | Taslak: ${a.drafted} | Cevap: <b>${a.replied} (%${a.reply_rate_pct})</b> | Görüşme: ${a.meetings} | Deneme: ${a.trials} | Bounce: ${a.bounced}</div>
+              </div>
+              <div class="card" style="margin:0; background:var(--bg);">
+                <b>Varyant B</b> — <span class="muted">${esc(t.subject_b)}</span>
+                <div style="margin-top:6px;">Gönderilen: <b>${b.sent}</b> | Taslak: ${b.drafted} | Cevap: <b>${b.replied} (%${b.reply_rate_pct})</b> | Görüşme: ${b.meetings} | Deneme: ${b.trials} | Bounce: ${b.bounced}</div>
+              </div>
+            </div>
+          </div>`;
+      }).join("");
+    }
+  }
+
+  async function saveOAuthCreds() {
+    await api("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        values: {
+          google_client_id: document.getElementById("set-google-client-id").value.trim(),
+          google_client_secret: document.getElementById("set-google-client-secret").value.trim(),
+        },
+      }),
+    });
+    toast("Google OAuth bilgileri kaydedildi.");
+  }
+
+  async function startGoogleOAuth() {
+    try {
+      const lim = parseInt(document.getElementById("set-daily-limit").value || "20");
+      const r = await api(`/api/oauth/google/start?daily_limit=${lim}`);
+      window.location.href = r.auth_url;
+    } catch (e) { toast(e.message, true); }
+  }
+
+  async function addSmtpAccount() {
+    try {
+      await api("/api/accounts/smtp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: document.getElementById("smtp-email").value.trim(),
+          display_name: document.getElementById("smtp-name").value.trim(),
+          password: document.getElementById("smtp-pass").value,
+          daily_limit: parseInt(document.getElementById("smtp-limit").value || "20"),
+          smtp_host: document.getElementById("smtp-host").value.trim(),
+          imap_host: document.getElementById("imap-host").value.trim(),
+        }),
+      });
+      toast("SMTP/IMAP hesabı eklendi.");
+      loadAccounts(); loadDashboard();
+    } catch (e) { toast(e.message, true); }
+  }
+
+  function updateNewLimitHint() {
+    const tot = parseInt(document.getElementById("set-daily-limit").value || "20");
+    const rec = Math.max(1, Math.floor(tot / 4));
+    const el = document.getElementById("new-limit-hint");
+    if (el) el.textContent = `Önerilen güvenli değer: ${rec} (${tot} ÷ 4 adım: 1., 3., 7., 12. gün)`;
+  }
+
+  async function saveGeneralSettings() {
+    await api("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        values: {
+          default_daily_limit: document.getElementById("set-daily-limit").value || "20",
+          daily_new_leads_limit: document.getElementById("set-daily-new-limit").value || "5",
+          apply_daily_limit_to_all: document.getElementById("set-apply-limit-all").checked ? "true" : "false",
+          business_hours_start: document.getElementById("set-bh-start").value,
+          business_hours_end: document.getElementById("set-bh-end").value,
+          business_hours_enabled: document.getElementById("set-bh-enabled").checked ? "true" : "false",
+          min_jitter_seconds: document.getElementById("set-jitter-min").value,
+          max_jitter_seconds: document.getElementById("set-jitter-max").value,
+          archive_after_day12_days: document.getElementById("set-archive-days").value,
+          opt_out_footer: document.getElementById("set-optout").value,
+        },
+      }),
+    });
+    toast("Ayarlar ve günlük limit kaydedildi.");
+    loadAccounts(); loadDashboard();
+  }
+
+  function esc(s) {
+    return String(s || "").replace(/[&<>"']/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
+  }
+  function escAttr(s) { return esc(s).replace(/\n/g, " "); }
+
+  // Init
+  (async function init() {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("oauth_ok")) toast(`Google Workspace bağlandı: ${params.get("oauth_ok")}`);
+    if (params.get("oauth_error")) toast(`OAuth hatası: ${params.get("oauth_error")}`, true);
+    await loadAccounts();
+    await loadDashboard();
+    if (window.location.hash === "#accounts") switchTab("accounts");
+    else await loadTracking();
+  })();
+</script>
+</body>
+</html>

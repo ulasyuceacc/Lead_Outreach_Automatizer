@@ -1,0 +1,1486 @@
+"""BaretAI Cold Email Outreach, Unified Inbox & 6-Column CRM Tracking FastAPI Application."""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import HTMLResponse, RedirectResponse
+from googleapiclient.discovery import build
+from pydantic import BaseModel
+from sqlalchemy import or_, text
+from sqlalchemy.orm import Session
+
+from .config import APP_BASE_URL, BASE_DIR
+from .crypto import encrypt_secret
+from .database import Base, SessionLocal, engine, get_db
+from .models import AbTest, DraftMessage, EmailAccount, InboxMessage, Lead, OutreachCampaign, SectorTemplate, VerifiedEmailCache
+from .services.ai_service import personalize_draft_with_gemini
+from .services.email_service import build_google_oauth_flow, send_email_via_account, sync_account_inbox
+from .services.import_service import import_leads_from_bytes, import_leads_from_path
+from .services.scheduler_service import (
+    cancel_bulk_send_job,
+    enroll_leads_into_campaigns,
+    generate_due_followup_drafts_and_archive,
+    get_bulk_send_status,
+    reset_daily_counters_if_needed,
+    run_periodic_tick,
+    send_draft_now,
+    start_bulk_send_job,
+)
+from .services.settings_service import ensure_seed_data, get_all_settings, set_setting, tr_today_str
+from .services.verifier_service import get_mv_credits, get_mv_job_status, start_mv_verification_job, verify_leads_with_millionverifier
+
+# Allow OAuth2 on http://127.0.0.1 for local desktop usage
+os.environ.setdefault("OAUTHLIB_INSECURE_TRANSPORT", "1")
+os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
+
+_oauth_states: dict[str, dict[str, Any]] = {}
+_scheduler = BackgroundScheduler(daemon=True)
+
+
+def _scheduled_job() -> None:
+    db = SessionLocal()
+    try:
+        run_periodic_tick(db)
+    except Exception as exc:
+        print(f"[SCHEDULER WARN] {exc}")
+    finally:
+        db.close()
+
+
+def _run_sqlite_migrations() -> None:
+    """Safely add new columns to existing SQLite tables without losing data."""
+    with engine.begin() as conn:
+        cols = {row[1] for row in conn.execute(text("PRAGMA table_info(leads)")).fetchall()}
+        if "mv_status" not in cols:
+            conn.execute(text("ALTER TABLE leads ADD COLUMN mv_status VARCHAR(40) NOT NULL DEFAULT 'unverified'"))
+        if "mv_subresult" not in cols:
+            conn.execute(text("ALTER TABLE leads ADD COLUMN mv_subresult VARCHAR(120) DEFAULT ''"))
+        if "mv_verified_at" not in cols:
+            conn.execute(text("ALTER TABLE leads ADD COLUMN mv_verified_at DATETIME"))
+        if "is_archived" not in cols:
+            conn.execute(text("ALTER TABLE leads ADD COLUMN is_archived BOOLEAN NOT NULL DEFAULT 0"))
+
+        camp_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(outreach_campaigns)")).fetchall()}
+        if "ab_test_id" not in camp_cols:
+            conn.execute(text("ALTER TABLE outreach_campaigns ADD COLUMN ab_test_id INTEGER"))
+        if "ab_variant" not in camp_cols:
+            conn.execute(text("ALTER TABLE outreach_campaigns ADD COLUMN ab_variant VARCHAR(4) DEFAULT ''"))
+
+        draft_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(draft_messages)")).fetchall()}
+        if "ab_test_id" not in draft_cols:
+            conn.execute(text("ALTER TABLE draft_messages ADD COLUMN ab_test_id INTEGER"))
+        if "ab_variant" not in draft_cols:
+            conn.execute(text("ALTER TABLE draft_messages ADD COLUMN ab_variant VARCHAR(4) DEFAULT ''"))
+
+        inbox_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(inbox_messages)")).fetchall()}
+        if "is_discarded" not in inbox_cols:
+            conn.execute(text("ALTER TABLE inbox_messages ADD COLUMN is_discarded BOOLEAN NOT NULL DEFAULT 0"))
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    Base.metadata.create_all(bind=engine)
+    _run_sqlite_migrations()
+    db = SessionLocal()
+    try:
+        ensure_seed_data(db)
+        reset_daily_counters_if_needed(db)
+    finally:
+        db.close()
+
+    if not _scheduler.running:
+        _scheduler.add_job(_scheduled_job, "interval", minutes=2, id="outreach_tick", replace_existing=True)
+        _scheduler.start()
+    yield
+    if _scheduler.running:
+        _scheduler.shutdown(wait=False)
+
+
+app = FastAPI(title="Lead_Outreach_Automatizer", version="1.0.0", lifespan=lifespan)
+
+
+# ---------------------------------------------------------------------------
+# Pydantic Schemas
+# ---------------------------------------------------------------------------
+
+class SmtpAccountCreate(BaseModel):
+    email: str
+    display_name: str = ""
+    password: str
+    smtp_host: str = "smtp.gmail.com"
+    smtp_port: int = 587
+    imap_host: str = "imap.gmail.com"
+    imap_port: int = 993
+    daily_limit: int = 20
+    signature: str = ""
+
+
+class AccountUpdate(BaseModel):
+    display_name: str | None = None
+    daily_limit: int | None = None
+    is_active: bool | None = None
+    signature: str | None = None
+
+
+class EnrollRequest(BaseModel):
+    lead_ids: list[int]
+    sector_key: str | None = None
+    account_id: int | None = None
+
+
+class ManualCampaignCreate(BaseModel):
+    contact_name: str
+    company_name: str
+    contact_email: str = ""
+    contact_phone: str = ""
+    channel: str = "WhatsApp"
+    stage: str = "yazildi"
+    next_step_at: str | None = None
+    notes: str = ""
+
+
+class CampaignUpdate(BaseModel):
+    channel: str | None = None
+    stage: str | None = None
+    next_step_at: str | None = None
+    sequence_status: str | None = None
+    notes: str | None = None
+    account_id: int | None = None
+
+
+class DraftUpdate(BaseModel):
+    subject: str | None = None
+    body: str | None = None
+    account_id: int | None = None
+
+
+class BulkSendRequest(BaseModel):
+    draft_ids: list[int]
+
+
+class InboxReplyRequest(BaseModel):
+    body: str
+
+
+class TemplateUpsert(BaseModel):
+    sector_key: str
+    sector_label: str
+    step_day: int
+    subject: str
+    body: str
+
+
+class SettingsUpdate(BaseModel):
+    values: dict[str, str]
+
+
+class VerifyMvRequest(BaseModel):
+    lead_ids: list[int] | None = None
+    max_api_calls: int = 100
+
+
+class BulkLeadIdsRequest(BaseModel):
+    lead_ids: list[int]
+    archive: bool = True
+
+
+class AbTestCreate(BaseModel):
+    name: str
+    sector_key: str = "all"
+    target_total_sends: int = 100
+    subject_a: str
+    body_a: str
+    subject_b: str
+    body_b: str
+
+
+class AbTestPatch(BaseModel):
+    status: str | None = None
+    target_total_sends: int | None = None
+
+
+class AbTestApplyWinner(BaseModel):
+    variant: str  # "A" or "B"
+    sector_key: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# UI Entry Point
+# ---------------------------------------------------------------------------
+
+@app.get("/", response_class=HTMLResponse)
+def index_page():
+    html_path = BASE_DIR / "templates" / "index.html"
+    return HTMLResponse(html_path.read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# Dashboard Stats & Settings
+# ---------------------------------------------------------------------------
+
+@app.get("/api/dashboard")
+def get_dashboard(db: Session = Depends(get_db)):
+    reset_daily_counters_if_needed(db)
+    now = datetime.now(timezone.utc)
+    settings = get_all_settings(db)
+    accounts = db.query(EmailAccount).all()
+    total_daily_cap = sum(a.daily_limit for a in accounts if a.is_active)
+    sent_today = sum(a.sent_today for a in accounts)
+
+    campaigns = db.query(OutreachCampaign).all()
+    overdue_count = 0
+    stage_counts: dict[str, int] = {}
+    for c in campaigns:
+        stage_counts[c.stage] = stage_counts.get(c.stage, 0) + 1
+        if c.stage not in ("arsivlendi", "bounce") and c.next_step_at:
+            ns = c.next_step_at if c.next_step_at.tzinfo else c.next_step_at.replace(tzinfo=timezone.utc)
+            if ns <= now:
+                overdue_count += 1
+
+    pending_drafts = db.query(DraftMessage).filter(DraftMessage.status == "draft").count()
+    unread_replies = (
+        db.query(InboxMessage)
+        .filter(
+            InboxMessage.is_campaign_reply == True,  # noqa: E712
+            InboxMessage.is_read == False,           # noqa: E712
+            InboxMessage.is_discarded == False,      # noqa: E712
+        )
+        .count()
+    )
+    total_leads = db.query(Lead).count()
+
+    return {
+        "auto_send_enabled": settings.get("auto_send_enabled", "false").lower() == "true",
+        "connected_accounts": len(accounts),
+        "active_accounts": sum(1 for a in accounts if a.is_active),
+        "sent_today": sent_today,
+        "total_daily_cap": total_daily_cap,
+        "pending_drafts": pending_drafts,
+        "overdue_count": overdue_count,
+        "unread_replies": unread_replies,
+        "total_leads": total_leads,
+        "total_campaigns": len(campaigns),
+        "stage_counts": stage_counts,
+    }
+
+
+@app.get("/api/settings")
+def api_get_settings(db: Session = Depends(get_db)):
+    return get_all_settings(db)
+
+
+@app.put("/api/settings")
+def api_update_settings(payload: SettingsUpdate, db: Session = Depends(get_db)):
+    apply_all = payload.values.get("apply_daily_limit_to_all", "false").lower() == "true"
+    for k, v in payload.values.items():
+        if k == "apply_daily_limit_to_all":
+            continue
+        set_setting(db, k, v)
+    if apply_all and "default_daily_limit" in payload.values:
+        try:
+            lim = max(1, min(500, int(payload.values["default_daily_limit"])))
+            db.query(EmailAccount).update({"daily_limit": lim}, synchronize_session=False)
+            db.commit()
+        except Exception:
+            pass
+    return {"ok": True, "settings": get_all_settings(db)}
+
+
+@app.post("/api/scheduler/tick")
+def api_manual_tick(db: Session = Depends(get_db)):
+    """Manually trigger inbox sync + due follow-up draft generation + auto-archive."""
+    return run_periodic_tick(db)
+
+
+# ---------------------------------------------------------------------------
+# Accounts: Gmail OAuth2 (Primary) + SMTP/IMAP (Fallback)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/accounts")
+def list_accounts(db: Session = Depends(get_db)):
+    reset_daily_counters_if_needed(db)
+    accs = db.query(EmailAccount).order_by(EmailAccount.id.asc()).all()
+    return [
+        {
+            "id": a.id,
+            "email": a.email,
+            "display_name": a.display_name,
+            "provider": a.provider,
+            "is_active": a.is_active,
+            "daily_limit": a.daily_limit,
+            "sent_today": a.sent_today,
+            "signature": a.signature,
+            "smtp_host": a.smtp_host,
+            "smtp_port": a.smtp_port,
+            "imap_host": a.imap_host,
+            "imap_port": a.imap_port,
+            "last_sync_at": a.last_sync_at.isoformat() if a.last_sync_at else None,
+            "last_send_at": a.last_send_at.isoformat() if a.last_send_at else None,
+            "status_message": a.status_message,
+        }
+        for a in accs
+    ]
+
+
+@app.get("/api/oauth/google/start")
+def google_oauth_start(daily_limit: int = 20, db: Session = Depends(get_db)):
+    try:
+        state_token = secrets.token_urlsafe(24)
+        flow = build_google_oauth_flow(db, state=state_token)
+        auth_url, _ = flow.authorization_url(
+            access_type="offline",
+            include_granted_scopes="true",
+            prompt="consent select_account",
+        )
+        _oauth_states[state_token] = {"daily_limit": daily_limit}
+        return {"auth_url": auth_url}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/oauth/google/callback")
+def google_oauth_callback(request: Request, db: Session = Depends(get_db)):
+    state_token = request.query_params.get("state", "")
+    code = request.query_params.get("code", "")
+    err = request.query_params.get("error", "")
+    if err or not code:
+        return RedirectResponse(url=f"/?oauth_error={err or 'missing_code'}#accounts")
+
+    meta = _oauth_states.pop(state_token, {"daily_limit": 20})
+    try:
+        flow = build_google_oauth_flow(db, state=state_token)
+        flow.fetch_token(code=code)
+        creds = flow.credentials
+
+        oauth2_srv = build("oauth2", "v2", credentials=creds, cache_discovery=False)
+        user_info = oauth2_srv.userinfo().get().execute()
+        email_addr = (user_info.get("email") or "").lower().strip()
+        display_name = user_info.get("name") or email_addr
+
+        if not email_addr:
+            raise ValueError("Google hesabının e-posta adresi alınamadı.")
+
+        acc = db.query(EmailAccount).filter(EmailAccount.email == email_addr).first()
+        if acc:
+            acc.provider = "gmail_oauth"
+            acc.display_name = display_name
+            acc.encrypted_oauth_json = encrypt_secret(creds.to_json())
+            acc.is_active = True
+            acc.status_message = "Gmail OAuth2 bağlı"
+        else:
+            acc = EmailAccount(
+                email=email_addr,
+                display_name=display_name,
+                provider="gmail_oauth",
+                is_active=True,
+                daily_limit=int(meta.get("daily_limit", 20)),
+                sent_today=0,
+                sent_today_date=tr_today_str(),
+                encrypted_oauth_json=encrypt_secret(creds.to_json()),
+                status_message="Gmail OAuth2 bağlı",
+            )
+            db.add(acc)
+        db.commit()
+        return RedirectResponse(url=f"/?oauth_ok={email_addr}#accounts")
+    except Exception as exc:
+        return RedirectResponse(url=f"/?oauth_error={str(exc)[:120]}#accounts")
+
+
+@app.post("/api/accounts/smtp")
+def add_smtp_account(payload: SmtpAccountCreate, db: Session = Depends(get_db)):
+    email_addr = payload.email.lower().strip()
+    if "@" not in email_addr:
+        raise HTTPException(status_code=400, detail="Geçersiz e-posta adresi.")
+    acc = db.query(EmailAccount).filter(EmailAccount.email == email_addr).first()
+    if acc:
+        acc.display_name = payload.display_name or acc.display_name
+        acc.provider = "smtp_imap"
+        acc.smtp_host = payload.smtp_host
+        acc.smtp_port = payload.smtp_port
+        acc.imap_host = payload.imap_host
+        acc.imap_port = payload.imap_port
+        acc.daily_limit = payload.daily_limit
+        acc.signature = payload.signature
+        acc.encrypted_password = encrypt_secret(payload.password)
+        acc.is_active = True
+        acc.status_message = "SMTP/IMAP bağlı"
+    else:
+        acc = EmailAccount(
+            email=email_addr,
+            display_name=payload.display_name or email_addr,
+            provider="smtp_imap",
+            is_active=True,
+            daily_limit=payload.daily_limit,
+            sent_today=0,
+            sent_today_date=tr_today_str(),
+            signature=payload.signature,
+            smtp_host=payload.smtp_host,
+            smtp_port=payload.smtp_port,
+            imap_host=payload.imap_host,
+            imap_port=payload.imap_port,
+            encrypted_password=encrypt_secret(payload.password),
+            status_message="SMTP/IMAP bağlı",
+        )
+        db.add(acc)
+    db.commit()
+    return {"ok": True, "id": acc.id, "email": acc.email}
+
+
+@app.patch("/api/accounts/{account_id}")
+def update_account(account_id: int, payload: AccountUpdate, db: Session = Depends(get_db)):
+    acc = db.query(EmailAccount).filter(EmailAccount.id == account_id).first()
+    if not acc:
+        raise HTTPException(status_code=404, detail="Hesap bulunamadı.")
+    if payload.display_name is not None:
+        acc.display_name = payload.display_name
+    if payload.daily_limit is not None:
+        acc.daily_limit = max(1, min(500, payload.daily_limit))
+    if payload.is_active is not None:
+        acc.is_active = payload.is_active
+    if payload.signature is not None:
+        acc.signature = payload.signature
+    db.commit()
+    return {"ok": True}
+
+
+@app.delete("/api/accounts/{account_id}")
+def delete_account(account_id: int, db: Session = Depends(get_db)):
+    acc = db.query(EmailAccount).filter(EmailAccount.id == account_id).first()
+    if not acc:
+        raise HTTPException(status_code=404, detail="Hesap bulunamadı.")
+    db.delete(acc)
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/accounts/{account_id}/sync")
+def sync_one_account(account_id: int, db: Session = Depends(get_db)):
+    acc = db.query(EmailAccount).filter(EmailAccount.id == account_id).first()
+    if not acc:
+        raise HTTPException(status_code=404, detail="Hesap bulunamadı.")
+    return sync_account_inbox(acc, db)
+
+
+# ---------------------------------------------------------------------------
+# Tracking Panel (6 Columns + Red Overdue Pinning)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/tracking")
+def list_tracking(
+    stage: str = Query("all"),
+    stages: str = Query(""),         # comma-separated multi-stage filter
+    q: str = Query(""),
+    ad_q: str = Query(""),
+    isletme_q: str = Query(""),
+    channel: str = Query(""),
+    step_filter: str = Query("all"), # all | 0 | 1 | 3 | 7 | 12
+    due_filter: str = Query("all"),  # all | overdue | upcoming | none
+    account_id: str = Query(""),
+    include_archived: bool = Query(False),
+    db: Session = Depends(get_db),
+):
+    query = db.query(OutreachCampaign)
+    selected_stages = [s.strip() for s in stages.split(",") if s.strip()]
+    if selected_stages:
+        query = query.filter(OutreachCampaign.stage.in_(selected_stages))
+    elif stage != "all":
+        query = query.filter(OutreachCampaign.stage == stage)
+    elif not include_archived:
+        query = query.filter(OutreachCampaign.stage != "arsivlendi")
+
+    if q.strip():
+        like = f"%{q.strip()}%"
+        query = query.filter(
+            or_(
+                OutreachCampaign.contact_name.ilike(like),
+                OutreachCampaign.company_name.ilike(like),
+                OutreachCampaign.contact_email.ilike(like),
+                OutreachCampaign.notes.ilike(like),
+            )
+        )
+    if ad_q.strip():
+        like_ad = f"%{ad_q.strip()}%"
+        query = query.filter(
+            or_(OutreachCampaign.contact_name.ilike(like_ad), OutreachCampaign.contact_email.ilike(like_ad))
+        )
+    if isletme_q.strip():
+        like_is = f"%{isletme_q.strip()}%"
+        query = query.filter(
+            or_(OutreachCampaign.company_name.ilike(like_is), OutreachCampaign.contact_role.ilike(like_is))
+        )
+    if channel.strip():
+        query = query.filter(OutreachCampaign.channel == channel.strip())
+    if step_filter != "all" and step_filter.isdigit():
+        query = query.filter(OutreachCampaign.current_step_day == int(step_filter))
+    if account_id and account_id.strip().isdigit():
+        query = query.filter(OutreachCampaign.account_id == int(account_id.strip()))
+
+    rows = query.all()
+    now = datetime.now(timezone.utc)
+    acc_map = {a.id: a.email for a in db.query(EmailAccount).all()}
+
+    items = []
+    for c in rows:
+        ns = c.next_step_at
+        if ns and ns.tzinfo is None:
+            ns = ns.replace(tzinfo=timezone.utc)
+        is_overdue = bool(ns and ns <= now and c.stage not in ("arsivlendi", "bounce"))
+        if due_filter == "overdue" and not is_overdue:
+            continue
+        if due_filter == "upcoming" and (is_overdue or not ns):
+            continue
+        if due_filter == "none" and ns is not None:
+            continue
+        items.append(
+            {
+                "id": c.id,
+                "ad": c.contact_name,
+                "isletme": c.company_name,
+                "email": c.contact_email,
+                "telefon": c.contact_phone,
+                "rol": c.contact_role,
+                "kanal": c.channel,
+                "son_mesaj_tarihi": c.last_message_at.isoformat() if c.last_message_at else None,
+                "asama": c.stage,
+                "sonraki_adim_tarihi": ns.isoformat() if ns else None,
+                "is_overdue": is_overdue,
+                "sequence_status": c.sequence_status,
+                "current_step_day": c.current_step_day,
+                "account_id": c.account_id,
+                "account_email": acc_map.get(c.account_id, ""),
+                "sector_key": c.sector_key,
+                "notes": c.notes,
+            }
+        )
+
+    # Pin overdue rows at the very top (earliest overdue first), then upcoming next_step_at
+    items.sort(
+        key=lambda x: (
+            0 if x["is_overdue"] else 1,
+            x["sonraki_adim_tarihi"] or "9999-12-31",
+            -x["id"],
+        )
+    )
+    return items
+
+
+@app.post("/api/tracking")
+def create_manual_tracking(payload: ManualCampaignCreate, db: Session = Depends(get_db)):
+    ns = None
+    if payload.next_step_at:
+        try:
+            ns = datetime.fromisoformat(payload.next_step_at)
+            if ns.tzinfo is None:
+                ns = ns.replace(tzinfo=timezone.utc)
+        except Exception:
+            ns = datetime.now(timezone.utc)
+    c = OutreachCampaign(
+        contact_name=payload.contact_name.strip(),
+        company_name=payload.company_name.strip(),
+        contact_email=payload.contact_email.lower().strip(),
+        contact_phone=payload.contact_phone.strip(),
+        channel=payload.channel,
+        stage=payload.stage,
+        last_message_at=datetime.now(timezone.utc),
+        next_step_at=ns,
+        sequence_status="paused" if payload.channel != "Email" else "active",
+        notes=payload.notes,
+    )
+    db.add(c)
+    db.commit()
+    return {"ok": True, "id": c.id}
+
+
+@app.patch("/api/tracking/{campaign_id}")
+def update_tracking(campaign_id: int, payload: CampaignUpdate, db: Session = Depends(get_db)):
+    c = db.query(OutreachCampaign).filter(OutreachCampaign.id == campaign_id).first()
+    if not c:
+        raise HTTPException(status_code=404, detail="Takip kaydı bulunamadı.")
+    if payload.channel is not None:
+        c.channel = payload.channel
+    if payload.stage is not None:
+        c.stage = payload.stage
+        if payload.stage in ("cevap_geldi", "gorusme", "deneme", "odeme"):
+            c.sequence_status = "replied"
+            db.query(DraftMessage).filter(
+                DraftMessage.campaign_id == c.id, DraftMessage.status == "draft"
+            ).update({"status": "cancelled", "error_message": f"Aşama '{payload.stage}' olarak güncellendi"})
+        elif payload.stage == "arsivlendi":
+            c.sequence_status = "archived"
+            c.next_step_at = None
+            db.query(DraftMessage).filter(
+                DraftMessage.campaign_id == c.id, DraftMessage.status == "draft"
+            ).update({"status": "cancelled", "error_message": "Arşivlendiği için takip iptal edildi"})
+        elif payload.stage == "bounce":
+            c.sequence_status = "bounced"
+            c.next_step_at = None
+            db.query(DraftMessage).filter(
+                DraftMessage.campaign_id == c.id, DraftMessage.status == "draft"
+            ).update({"status": "cancelled", "error_message": "Bounce nedeniyle iptal edildi"})
+            if c.contact_email:
+                db.query(Lead).filter(Lead.email == c.contact_email.lower().strip()).update(
+                    {"mv_status": "invalid", "mv_subresult": "Bounce (Teslim Edilemedi)"},
+                    synchronize_session=False,
+                )
+    if payload.next_step_at is not None:
+        if payload.next_step_at == "":
+            c.next_step_at = None
+        else:
+            dt = datetime.fromisoformat(payload.next_step_at)
+            c.next_step_at = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    if payload.sequence_status is not None:
+        c.sequence_status = payload.sequence_status
+    if payload.notes is not None:
+        c.notes = payload.notes
+    if payload.account_id is not None:
+        c.account_id = payload.account_id
+    db.commit()
+    return {"ok": True}
+
+
+@app.delete("/api/tracking/{campaign_id}")
+def delete_tracking(campaign_id: int, db: Session = Depends(get_db)):
+    c = db.query(OutreachCampaign).filter(OutreachCampaign.id == campaign_id).first()
+    if not c:
+        raise HTTPException(status_code=404, detail="Takip kaydı bulunamadı.")
+    if c.lead_id:
+        lead = db.query(Lead).filter(Lead.id == c.lead_id).first()
+        if lead:
+            lead.is_enrolled = False
+    db.delete(c)
+    db.commit()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Draft & Approval Queue (Manual Send now, Auto-Send toggleable)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/drafts")
+def list_drafts(status: str = Query("draft"), db: Session = Depends(get_db)):
+    q = db.query(DraftMessage)
+    if status != "all":
+        q = q.filter(DraftMessage.status == status)
+    rows = q.order_by(DraftMessage.scheduled_for.asc(), DraftMessage.id.desc()).limit(300).all()
+    acc_map = {a.id: a.email for a in db.query(EmailAccount).all()}
+    camp_map = {c.id: c for c in db.query(OutreachCampaign).all()}
+
+    out = []
+    for d in rows:
+        c = camp_map.get(d.campaign_id)
+        out.append(
+            {
+                "id": d.id,
+                "campaign_id": d.campaign_id,
+                "account_id": d.account_id,
+                "account_email": acc_map.get(d.account_id, "(Hesap atanmadı)"),
+                "contact_name": c.contact_name if c else "",
+                "company_name": c.company_name if c else "",
+                "sector_key": c.sector_key if c else "genel",
+                "step_day": d.step_day,
+                "to_email": d.to_email,
+                "subject": d.subject,
+                "body": d.body,
+                "status": d.status,
+                "scheduled_for": d.scheduled_for.isoformat() if d.scheduled_for else None,
+                "sent_at": d.sent_at.isoformat() if d.sent_at else None,
+                "error_message": d.error_message,
+                "ai_personalized": d.ai_personalized,
+                "ab_test_id": d.ab_test_id,
+                "ab_variant": d.ab_variant or "",
+            }
+        )
+    return out
+
+
+@app.patch("/api/drafts/{draft_id}")
+def update_draft(draft_id: int, payload: DraftUpdate, db: Session = Depends(get_db)):
+    d = db.query(DraftMessage).filter(DraftMessage.id == draft_id).first()
+    if not d:
+        raise HTTPException(status_code=404, detail="Taslak bulunamadı.")
+    if payload.subject is not None:
+        d.subject = payload.subject
+    if payload.body is not None:
+        d.body = payload.body
+    if payload.account_id is not None:
+        d.account_id = payload.account_id
+        c = db.query(OutreachCampaign).filter(OutreachCampaign.id == d.campaign_id).first()
+        if c and not c.gmail_thread_id:
+            c.account_id = payload.account_id
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/drafts/{draft_id}/send")
+def api_send_draft(draft_id: int, db: Session = Depends(get_db)):
+    res = send_draft_now(db, draft_id)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("error", "Gönderim başarısız."))
+    return res
+
+
+@app.post("/api/drafts/send-bulk")
+def api_send_bulk(payload: BulkSendRequest, db: Session = Depends(get_db)):
+    return start_bulk_send_job(db, payload.draft_ids)
+
+
+@app.get("/api/drafts/send-bulk/status")
+def api_send_bulk_status():
+    return get_bulk_send_status()
+
+
+@app.post("/api/drafts/send-bulk/cancel")
+def api_send_bulk_cancel():
+    return cancel_bulk_send_job()
+
+
+@app.post("/api/drafts/delete-bulk")
+def api_delete_bulk_drafts(payload: BulkSendRequest, db: Session = Depends(get_db)):
+    if not payload.draft_ids:
+        return {"deleted": 0}
+    deleted = (
+        db.query(DraftMessage)
+        .filter(DraftMessage.id.in_(payload.draft_ids), DraftMessage.status != "sent")
+        .delete(synchronize_session=False)
+    )
+    db.commit()
+    return {"ok": True, "deleted": deleted}
+
+
+@app.post("/api/drafts/{draft_id}/ai-personalize")
+def api_ai_personalize(draft_id: int, db: Session = Depends(get_db)):
+    d = db.query(DraftMessage).filter(DraftMessage.id == draft_id).first()
+    if not d:
+        raise HTTPException(status_code=404, detail="Taslak bulunamadı.")
+    c = db.query(OutreachCampaign).filter(OutreachCampaign.id == d.campaign_id).first()
+    lead = db.query(Lead).filter(Lead.id == c.lead_id).first() if (c and c.lead_id) else None
+    try:
+        res = personalize_draft_with_gemini(
+            subject=d.subject,
+            body=d.body,
+            contact_name=c.contact_name if c else "",
+            company_name=c.company_name if c else "",
+            role=c.contact_role if c else "",
+            sector=(lead.sector if lead else (c.sector_key if c else "")),
+            city=(lead.city if lead else ""),
+            notes=(lead.notes if lead else (c.notes if c else "")),
+        )
+        d.subject = res["subject"]
+        d.body = res["body"]
+        d.ai_personalized = True
+        db.commit()
+        return {"ok": True, "subject": d.subject, "body": d.body}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/drafts/{draft_id}")
+def delete_draft(draft_id: int, db: Session = Depends(get_db)):
+    d = db.query(DraftMessage).filter(DraftMessage.id == draft_id).first()
+    if not d:
+        raise HTTPException(status_code=404, detail="Taslak bulunamadı.")
+    db.delete(d)
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/drafts/generate-due")
+def api_generate_due(db: Session = Depends(get_db)):
+    return generate_due_followup_drafts_and_archive(db)
+
+
+# ---------------------------------------------------------------------------
+# Unified Inbox (All 5 Accounts — Campaign Replies + All Mail + Reply)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/inbox")
+def list_inbox(
+    tab: str = Query("replies"),  # replies | all | bounces
+    account_id: int | None = Query(None),
+    q: str = Query(""),
+    db: Session = Depends(get_db),
+):
+    query = db.query(InboxMessage).filter(InboxMessage.is_discarded == False)  # noqa: E712
+    if tab == "replies":
+        query = query.filter(InboxMessage.is_campaign_reply == True)  # noqa: E712
+    elif tab == "bounces":
+        query = query.filter(or_(InboxMessage.is_bounce == True, InboxMessage.is_auto_reply == True))  # noqa: E712
+    if account_id:
+        query = query.filter(InboxMessage.account_id == account_id)
+    if q.strip():
+        like = f"%{q.strip()}%"
+        query = query.filter(
+            or_(
+                InboxMessage.from_email.ilike(like),
+                InboxMessage.from_name.ilike(like),
+                InboxMessage.subject.ilike(like),
+                InboxMessage.snippet.ilike(like),
+            )
+        )
+
+    rows = query.order_by(InboxMessage.received_at.desc()).limit(200).all()
+    acc_map = {a.id: a.email for a in db.query(EmailAccount).all()}
+    return [
+        {
+            "id": m.id,
+            "account_id": m.account_id,
+            "account_email": acc_map.get(m.account_id, ""),
+            "thread_id": m.thread_id,
+            "from_email": m.from_email,
+            "from_name": m.from_name,
+            "to_email": m.to_email,
+            "subject": m.subject,
+            "snippet": m.snippet,
+            "body_text": m.body_text,
+            "received_at": m.received_at.isoformat() if m.received_at else None,
+            "is_read": m.is_read,
+            "is_outbound": m.is_outbound,
+            "campaign_id": m.campaign_id,
+            "is_campaign_reply": m.is_campaign_reply,
+            "is_bounce": m.is_bounce,
+            "is_auto_reply": m.is_auto_reply,
+        }
+        for m in rows
+    ]
+
+
+@app.post("/api/inbox/sync-all")
+def sync_all_inboxes(db: Session = Depends(get_db)):
+    results = []
+    for acc in db.query(EmailAccount).filter(EmailAccount.is_active == True).all():  # noqa: E712
+        r = sync_account_inbox(acc, db)
+        results.append({"email": acc.email, **r})
+    return {"results": results}
+
+
+@app.post("/api/inbox/{msg_id}/reply")
+def reply_inbox_message(msg_id: int, payload: InboxReplyRequest, db: Session = Depends(get_db)):
+    msg = db.query(InboxMessage).filter(InboxMessage.id == msg_id).first()
+    if not msg:
+        raise HTTPException(status_code=404, detail="Mesaj bulunamadı.")
+    acc = db.query(EmailAccount).filter(EmailAccount.id == msg.account_id).first()
+    if not acc:
+        raise HTTPException(status_code=400, detail="Gönderici hesap bulunamadı.")
+    subj = msg.subject if msg.subject.lower().startswith("re:") else f"Re: {msg.subject}"
+    try:
+        sent = send_email_via_account(
+            acc,
+            db,
+            to_email=msg.from_email,
+            subject=subj,
+            body_text=payload.body,
+            thread_id=msg.thread_id or "",
+            in_reply_to=msg.message_id_header or "",
+        )
+        msg.is_read = True
+        now = datetime.now(timezone.utc)
+        if msg.campaign_id:
+            camp = db.query(OutreachCampaign).filter(OutreachCampaign.id == msg.campaign_id).first()
+            if camp:
+                camp.last_message_at = now
+        # Log outbound reply in unified inbox
+        db.add(
+            InboxMessage(
+                account_id=acc.id,
+                external_id=sent.get("gmail_message_id") or f"out-{now.timestamp()}",
+                thread_id=sent.get("gmail_thread_id") or msg.thread_id,
+                message_id_header=sent.get("message_id_header", ""),
+                from_email=acc.email,
+                from_name=acc.display_name or acc.email,
+                to_email=msg.from_email,
+                subject=subj,
+                snippet=payload.body[:220],
+                body_text=payload.body,
+                received_at=now,
+                is_read=True,
+                is_outbound=True,
+                campaign_id=msg.campaign_id,
+            )
+        )
+        db.commit()
+        return {"ok": True}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/inbox/{msg_id}/mark-read")
+def mark_inbox_read(msg_id: int, db: Session = Depends(get_db)):
+    msg = db.query(InboxMessage).filter(InboxMessage.id == msg_id).first()
+    if msg:
+        msg.is_read = True
+        db.commit()
+    return {"ok": True}
+
+
+@app.delete("/api/inbox/{msg_id}")
+def discard_inbox_message(msg_id: int, db: Session = Depends(get_db)):
+    msg = db.query(InboxMessage).filter(InboxMessage.id == msg_id).first()
+    if not msg:
+        raise HTTPException(status_code=404, detail="Mesaj bulunamadı.")
+    msg.is_discarded = True
+    msg.is_read = True
+    db.commit()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Lead & Decision-Maker Importer + Search Explorer
+# ---------------------------------------------------------------------------
+
+@app.post("/api/leads/import")
+async def api_import_leads(
+    file: UploadFile = File(...),
+    exclude_generic_emails: bool = Form(True),
+    db: Session = Depends(get_db),
+):
+    content = await file.read()
+    return import_leads_from_bytes(
+        db,
+        filename=file.filename or "leads.csv",
+        content=content,
+        exclude_generic_emails=exclude_generic_emails,
+    )
+
+
+@app.post("/api/leads/import-preset")
+def api_import_preset(db: Session = Depends(get_db)):
+    """One-click import of baretai_lead Top 35% + Karabük non-generic decision makers."""
+    root = BASE_DIR.parent / "lead_engine" / "outputs"
+    candidates = [
+        root / "baretai_lead" / "baretai_lead_karar_vericiler_top35.xlsx",
+        root / "karabuk" / "karabuk_karar_vericiler_top35.xlsx",
+    ]
+    results = []
+    for p in candidates:
+        if p.exists():
+            results.append(import_leads_from_path(db, p, exclude_generic_emails=True))
+    return {"results": results}
+
+
+@app.get("/api/leads/filter-options")
+def leads_filter_options(db: Session = Depends(get_db)):
+    """Distinct sorted dropdown options (with counts) for every select-filter column."""
+    from collections import Counter
+
+    rows = db.query(Lead.city, Lead.sector, Lead.role, Lead.cloud_mail).all()
+    cities = Counter((r[0] or "").strip() for r in rows if (r[0] or "").strip())
+    sectors = Counter((r[1] or "").strip() for r in rows if (r[1] or "").strip())
+    roles = Counter((r[2] or "").strip() for r in rows if (r[2] or "").strip())
+    clouds = Counter((r[3] or "").strip() for r in rows if (r[3] or "").strip())
+
+    return {
+        "cities": [{"value": k, "count": v} for k, v in cities.most_common()],
+        "sectors": [{"value": k, "count": v} for k, v in sectors.most_common()],
+        "roles": [{"value": k, "count": v} for k, v in roles.most_common(120)],
+        "cloud_mails": [{"value": k, "count": v} for k, v in clouds.most_common()],
+    }
+
+
+@app.get("/api/leads")
+def search_leads(
+    q: str = Query(""),
+    name_q: str = Query(""),
+    company_q: str = Query(""),
+    role: str = Query(""),
+    city: str = Query(""),
+    sector: str = Query(""),
+    cloud_mail: str = Query(""),
+    score_band: str = Query("all"),       # all | 80+ | 60-79 | 40-59 | 60+ | 0-39
+    min_score: int = Query(0),
+    email_type: str = Query("all"),       # all | personal | generic
+    mv_status: str = Query("all"),        # all | unverified | ok | catch_all | invalid | disposable | unknown
+    enrolled: str = Query("all"),         # all | not_enrolled | enrolled
+    limit: int = Query(200),
+    offset: int = Query(0),
+    db: Session = Depends(get_db),
+):
+    query = db.query(Lead)
+    if q.strip() and len(q.strip()) >= 3:
+        like = f"%{q.strip()}%"
+        query = query.filter(
+            or_(
+                Lead.full_name.ilike(like),
+                Lead.company_name.ilike(like),
+                Lead.email.ilike(like),
+                Lead.role.ilike(like),
+                Lead.city.ilike(like),
+                Lead.sector.ilike(like),
+                Lead.notes.ilike(like),
+            )
+        )
+    if name_q.strip() and len(name_q.strip()) >= 3:
+        query = query.filter(Lead.full_name.ilike(f"%{name_q.strip()}%"))
+    if company_q.strip() and len(company_q.strip()) >= 3:
+        query = query.filter(Lead.company_name.ilike(f"%{company_q.strip()}%"))
+    if role.strip():
+        query = query.filter(Lead.role == role.strip())
+    if city.strip():
+        query = query.filter(Lead.city == city.strip())
+    if sector.strip():
+        query = query.filter(Lead.sector == sector.strip())
+    if cloud_mail.strip():
+        query = query.filter(Lead.cloud_mail == cloud_mail.strip())
+
+    if score_band == "80+":
+        query = query.filter(Lead.score >= 80)
+    elif score_band == "60-79":
+        query = query.filter(Lead.score >= 60, Lead.score <= 79)
+    elif score_band == "40-59":
+        query = query.filter(Lead.score >= 40, Lead.score <= 59)
+    elif score_band == "60+":
+        query = query.filter(Lead.score >= 60)
+    elif score_band == "0-39":
+        query = query.filter(Lead.score <= 39)
+    elif min_score > 0:
+        query = query.filter(Lead.score >= min_score)
+
+    if email_type == "personal":
+        query = query.filter(Lead.email_type == "Doğrudan Kişisel")
+    elif email_type == "generic":
+        query = query.filter(Lead.email_type == "Genel Kurumsal")
+
+    if mv_status != "all":
+        if mv_status == "invalid_any":
+            query = query.filter(Lead.mv_status.in_(("invalid", "disposable")))
+        else:
+            query = query.filter(Lead.mv_status == mv_status)
+
+    if enrolled == "archived":
+        query = query.filter(Lead.is_archived == True)  # noqa: E712
+    else:
+        query = query.filter(Lead.is_archived == False)  # noqa: E712
+        if enrolled == "not_enrolled":
+            query = query.filter(Lead.is_enrolled == False)  # noqa: E712
+        elif enrolled == "enrolled":
+            query = query.filter(Lead.is_enrolled == True)  # noqa: E712
+
+    total_matched = query.count()
+    safe_limit = max(1, min(limit, 500))
+    safe_offset = max(0, offset)
+    rows = query.order_by(Lead.score.desc(), Lead.id.asc()).offset(safe_offset).limit(safe_limit).all()
+    return {
+        "total_matched": total_matched,
+        "limit": safe_limit,
+        "offset": safe_offset,
+        "items": [
+            {
+                "id": l.id,
+                "full_name": l.full_name,
+                "company_name": l.company_name,
+                "role": l.role,
+                "email": l.email,
+                "email_type": l.email_type,
+                "phone": l.phone,
+                "linkedin_url": l.linkedin_url,
+                "website": l.website,
+                "sector": l.sector,
+                "city": l.city,
+                "score": l.score,
+                "cloud_mail": l.cloud_mail,
+                "notes": l.notes,
+                "source_file": l.source_file,
+                "is_enrolled": l.is_enrolled,
+                "is_archived": bool(l.is_archived),
+                "mv_status": l.mv_status or "unverified",
+                "mv_subresult": l.mv_subresult or "",
+                "mv_verified_at": l.mv_verified_at.isoformat() if l.mv_verified_at else None,
+            }
+            for l in rows
+        ],
+    }
+
+
+@app.get("/api/mv/credits")
+def api_mv_credits(db: Session = Depends(get_db)):
+    try:
+        return get_mv_credits(db)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/leads/verify-mv")
+def api_verify_leads_mv(payload: VerifyMvRequest, db: Session = Depends(get_db)):
+    try:
+        return start_mv_verification_job(
+            db,
+            lead_ids=payload.lead_ids,
+            max_api_calls=max(1, min(500, payload.max_api_calls)),
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/leads/verify-mv/status")
+def api_verify_leads_mv_status():
+    return get_mv_job_status()
+
+
+# ---------------------------------------------------------------------------
+# Reports & Analytics Overview
+# ---------------------------------------------------------------------------
+
+@app.get("/api/reports/overview")
+def api_reports_overview(db: Session = Depends(get_db)):
+    from collections import Counter
+    from datetime import timedelta
+
+    reset_daily_counters_if_needed(db)
+    now = datetime.now(timezone.utc)
+
+    sent_drafts = db.query(DraftMessage).filter(DraftMessage.status == "sent").all()
+    pending_drafts = db.query(DraftMessage).filter(DraftMessage.status == "draft").count()
+    campaigns = db.query(OutreachCampaign).all()
+    accounts = db.query(EmailAccount).order_by(EmailAccount.id.asc()).all()
+    leads = db.query(Lead).all()
+    cached_verified_total = db.query(VerifiedEmailCache).count()
+
+    total_sent = len(sent_drafts)
+    replied_campaigns = [
+        c for c in campaigns
+        if c.sequence_status == "replied" or c.stage in ("cevap_geldi", "gorusme", "deneme", "odeme")
+    ]
+    bounced_campaigns = [c for c in campaigns if c.sequence_status == "bounced"]
+    contacted_campaigns = [c for c in campaigns if c.current_step_day >= 1 or c.last_message_at is not None]
+
+    denom_reply = max(1, len(contacted_campaigns))
+    reply_rate = round((len(replied_campaigns) / denom_reply) * 100, 1) if contacted_campaigns else 0.0
+    bounce_rate = round((len(bounced_campaigns) / max(1, total_sent)) * 100, 1) if total_sent else 0.0
+
+    stage_order = ["yazildi", "mail_gonderildi", "cevap_geldi", "gorusme", "deneme", "odeme", "bounce", "arsivlendi"]
+    stage_cnt = Counter(c.stage for c in campaigns)
+    stages = [{"stage": s, "count": stage_cnt.get(s, 0)} for s in stage_order]
+
+    mv_cnt = Counter((l.mv_status or "unverified") for l in leads)
+    mv_breakdown = {
+        "ok": mv_cnt.get("ok", 0),
+        "catch_all": mv_cnt.get("catch_all", 0),
+        "invalid": mv_cnt.get("invalid", 0) + mv_cnt.get("disposable", 0),
+        "unknown": mv_cnt.get("unknown", 0),
+        "unverified": mv_cnt.get("unverified", 0),
+        "permanent_cache_total": cached_verified_total,
+    }
+
+    # Per-account stats
+    sent_by_acc = Counter(d.account_id for d in sent_drafts)
+    reply_by_acc = Counter(c.account_id for c in replied_campaigns)
+    bounce_by_acc = Counter(c.account_id for c in bounced_campaigns)
+    contacted_by_acc = Counter(c.account_id for c in contacted_campaigns)
+    by_account = []
+    for a in accounts:
+        c_cnt = contacted_by_acc.get(a.id, 0)
+        r_cnt = reply_by_acc.get(a.id, 0)
+        by_account.append(
+            {
+                "id": a.id,
+                "email": a.email,
+                "is_active": a.is_active,
+                "sent_today": a.sent_today,
+                "daily_limit": a.daily_limit,
+                "total_sent": sent_by_acc.get(a.id, 0),
+                "replies": r_cnt,
+                "reply_rate_pct": round((r_cnt / c_cnt) * 100, 1) if c_cnt else 0.0,
+                "bounces": bounce_by_acc.get(a.id, 0),
+            }
+        )
+
+    # By step day (1, 3, 7, 12)
+    step_cnt = Counter(d.step_day for d in sent_drafts)
+    by_step = [{"step_day": day, "sent": step_cnt.get(day, 0)} for day in (1, 3, 7, 12)]
+
+    # By sector
+    sector_stats: dict[str, dict[str, int]] = {}
+    for c in campaigns:
+        sk = c.sector_key or "genel"
+        if sk not in sector_stats:
+            sector_stats[sk] = {"total": 0, "replied": 0, "meetings": 0, "trials": 0, "paid": 0}
+        sector_stats[sk]["total"] += 1
+        if c.sequence_status == "replied" or c.stage in ("cevap_geldi", "gorusme", "deneme", "odeme"):
+            sector_stats[sk]["replied"] += 1
+        if c.stage == "gorusme":
+            sector_stats[sk]["meetings"] += 1
+        elif c.stage == "deneme":
+            sector_stats[sk]["trials"] += 1
+        elif c.stage == "odeme":
+            sector_stats[sk]["paid"] += 1
+    by_sector = [{"sector_key": k, **v} for k, v in sorted(sector_stats.items(), key=lambda x: x[1]["total"], reverse=True)]
+
+    # Last 14 days daily trend
+    daily_sent: Counter[str] = Counter()
+    for d in sent_drafts:
+        if d.sent_at:
+            daily_sent[d.sent_at.strftime("%Y-%m-%d")] += 1
+    daily_replies: Counter[str] = Counter()
+    for m in db.query(InboxMessage).filter(InboxMessage.is_campaign_reply == True).all():  # noqa: E712
+        if m.received_at:
+            daily_replies[m.received_at.strftime("%Y-%m-%d")] += 1
+
+    daily_trend = []
+    for i in range(13, -1, -1):
+        day_str = (now - timedelta(days=i)).strftime("%Y-%m-%d")
+        daily_trend.append(
+            {
+                "date": day_str,
+                "sent": daily_sent.get(day_str, 0),
+                "replies": daily_replies.get(day_str, 0),
+            }
+        )
+
+    return {
+        "summary": {
+            "total_sent": total_sent,
+            "total_contacted_people": len(contacted_campaigns),
+            "total_replied": len(replied_campaigns),
+            "reply_rate_pct": reply_rate,
+            "total_bounced": len(bounced_campaigns),
+            "bounce_rate_pct": bounce_rate,
+            "active_campaigns": sum(1 for c in campaigns if c.stage != "arsivlendi"),
+            "archived_campaigns": stage_cnt.get("arsivlendi", 0),
+            "pending_drafts": pending_drafts,
+            "total_leads": len(leads),
+            "enrolled_leads": sum(1 for l in leads if l.is_enrolled),
+        },
+        "stages": stages,
+        "mv_breakdown": mv_breakdown,
+        "by_account": by_account,
+        "by_step": by_step,
+        "by_sector": by_sector,
+        "daily_trend": daily_trend,
+        "ab_tests": [_compute_ab_test_stats(db, t) for t in db.query(AbTest).order_by(AbTest.id.desc()).all()],
+    }
+
+
+@app.post("/api/leads/enroll")
+def api_enroll_leads(payload: EnrollRequest, db: Session = Depends(get_db)):
+    return enroll_leads_into_campaigns(
+        db,
+        payload.lead_ids,
+        sector_key_override=payload.sector_key or None,
+        account_id_override=payload.account_id or None,
+    )
+
+
+@app.post("/api/leads/archive")
+def api_archive_leads(payload: BulkLeadIdsRequest, db: Session = Depends(get_db)):
+    if not payload.lead_ids:
+        return {"updated": 0}
+    updated = (
+        db.query(Lead)
+        .filter(Lead.id.in_(payload.lead_ids))
+        .update({"is_archived": bool(payload.archive)}, synchronize_session=False)
+    )
+    db.commit()
+    return {"ok": True, "updated": updated, "archived": bool(payload.archive)}
+
+
+@app.post("/api/leads/delete")
+def api_delete_leads(payload: BulkLeadIdsRequest, db: Session = Depends(get_db)):
+    if not payload.lead_ids:
+        return {"deleted": 0}
+    # Detach lead_id from any existing campaigns so tracking history stays intact
+    db.query(OutreachCampaign).filter(OutreachCampaign.lead_id.in_(payload.lead_ids)).update(
+        {"lead_id": None}, synchronize_session=False
+    )
+    deleted = db.query(Lead).filter(Lead.id.in_(payload.lead_ids)).delete(synchronize_session=False)
+    db.commit()
+    return {"ok": True, "deleted": deleted}
+
+
+# ---------------------------------------------------------------------------
+# Sector-Specific Templates (Day 1, 3, 7, 12)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/templates")
+def list_templates(db: Session = Depends(get_db)):
+    rows = db.query(SectorTemplate).order_by(SectorTemplate.sector_key.asc(), SectorTemplate.step_day.asc()).all()
+    return [
+        {
+            "id": t.id,
+            "sector_key": t.sector_key,
+            "sector_label": t.sector_label,
+            "step_day": t.step_day,
+            "subject": t.subject,
+            "body": t.body,
+        }
+        for t in rows
+    ]
+
+
+@app.put("/api/templates")
+def upsert_template(payload: TemplateUpsert, db: Session = Depends(get_db)):
+    tpl = (
+        db.query(SectorTemplate)
+        .filter(SectorTemplate.sector_key == payload.sector_key, SectorTemplate.step_day == payload.step_day)
+        .first()
+    )
+    if tpl:
+        tpl.sector_label = payload.sector_label
+        tpl.subject = payload.subject
+        tpl.body = payload.body
+    else:
+        tpl = SectorTemplate(
+            sector_key=payload.sector_key.strip().lower(),
+            sector_label=payload.sector_label.strip(),
+            step_day=payload.step_day,
+            subject=payload.subject,
+            body=payload.body,
+        )
+        db.add(tpl)
+    db.commit()
+    return {"ok": True, "id": tpl.id}
+
+
+# ---------------------------------------------------------------------------
+# A/B Testing (Day 1 Cold Email)
+# ---------------------------------------------------------------------------
+
+def _compute_ab_test_stats(db: Session, test: AbTest) -> dict[str, Any]:
+    drafts = (
+        db.query(DraftMessage)
+        .filter(DraftMessage.ab_test_id == test.id, DraftMessage.step_day == 1)
+        .all()
+    )
+    campaigns = db.query(OutreachCampaign).filter(OutreachCampaign.ab_test_id == test.id).all()
+
+    stats: dict[str, dict[str, Any]] = {
+        "A": {"drafted": 0, "sent": 0, "replied": 0, "meetings": 0, "trials": 0, "paid": 0, "bounced": 0, "reply_rate_pct": 0.0},
+        "B": {"drafted": 0, "sent": 0, "replied": 0, "meetings": 0, "trials": 0, "paid": 0, "bounced": 0, "reply_rate_pct": 0.0},
+    }
+    for d in drafts:
+        v = d.ab_variant
+        if v not in stats:
+            continue
+        if d.status != "cancelled":
+            stats[v]["drafted"] += 1
+        if d.status == "sent":
+            stats[v]["sent"] += 1
+
+    for c in campaigns:
+        v = c.ab_variant
+        if v not in stats:
+            continue
+        if c.sequence_status == "bounced":
+            stats[v]["bounced"] += 1
+        if c.sequence_status == "replied" or c.stage in ("cevap_geldi", "gorusme", "deneme", "odeme"):
+            stats[v]["replied"] += 1
+        if c.stage == "gorusme":
+            stats[v]["meetings"] += 1
+        elif c.stage == "deneme":
+            stats[v]["trials"] += 1
+        elif c.stage == "odeme":
+            stats[v]["paid"] += 1
+
+    for v in ("A", "B"):
+        s_cnt = stats[v]["sent"]
+        stats[v]["reply_rate_pct"] = round((stats[v]["replied"] / s_cnt) * 100, 1) if s_cnt else 0.0
+
+    total_sent = stats["A"]["sent"] + stats["B"]["sent"]
+    winner = ""
+    if total_sent >= 10:
+        if stats["A"]["reply_rate_pct"] > stats["B"]["reply_rate_pct"]:
+            winner = "A"
+        elif stats["B"]["reply_rate_pct"] > stats["A"]["reply_rate_pct"]:
+            winner = "B"
+        elif stats["A"]["meetings"] + stats["A"]["trials"] > stats["B"]["meetings"] + stats["B"]["trials"]:
+            winner = "A"
+        elif stats["B"]["meetings"] + stats["B"]["trials"] > stats["A"]["meetings"] + stats["A"]["trials"]:
+            winner = "B"
+
+    return {
+        "id": test.id,
+        "name": test.name,
+        "sector_key": test.sector_key,
+        "target_total_sends": test.target_total_sends,
+        "total_sent": total_sent,
+        "status": test.status,
+        "subject_a": test.subject_a,
+        "body_a": test.body_a,
+        "subject_b": test.subject_b,
+        "body_b": test.body_b,
+        "stats": stats,
+        "winner": winner,
+        "created_at": test.created_at.isoformat() if test.created_at else None,
+        "completed_at": test.completed_at.isoformat() if test.completed_at else None,
+    }
+
+
+@app.get("/api/ab-tests")
+def api_list_ab_tests(db: Session = Depends(get_db)):
+    tests = db.query(AbTest).order_by(AbTest.id.desc()).all()
+    return [_compute_ab_test_stats(db, t) for t in tests]
+
+
+@app.post("/api/ab-tests")
+def api_create_ab_test(payload: AbTestCreate, db: Session = Depends(get_db)):
+    # Pause any other active test for the same sector (or global) so only 1 active test runs at a time
+    db.query(AbTest).filter(AbTest.status == "active").update({"status": "paused"}, synchronize_session=False)
+    t = AbTest(
+        name=payload.name.strip() or "1. Gün A/B Testi",
+        sector_key=(payload.sector_key or "all").strip(),
+        target_total_sends=max(2, min(5000, int(payload.target_total_sends))),
+        status="active",
+        subject_a=payload.subject_a.strip(),
+        body_a=payload.body_a.strip(),
+        subject_b=payload.subject_b.strip(),
+        body_b=payload.body_b.strip(),
+    )
+    db.add(t)
+    db.commit()
+    db.refresh(t)
+    return _compute_ab_test_stats(db, t)
+
+
+@app.patch("/api/ab-tests/{test_id}")
+def api_patch_ab_test(test_id: int, payload: AbTestPatch, db: Session = Depends(get_db)):
+    t = db.query(AbTest).filter(AbTest.id == test_id).first()
+    if not t:
+        raise HTTPException(status_code=404, detail="A/B testi bulunamadı.")
+    if payload.status is not None:
+        if payload.status == "active":
+            db.query(AbTest).filter(AbTest.id != test_id, AbTest.status == "active").update(
+                {"status": "paused"}, synchronize_session=False
+            )
+        t.status = payload.status
+    if payload.target_total_sends is not None:
+        t.target_total_sends = max(2, min(5000, int(payload.target_total_sends)))
+    db.commit()
+    return _compute_ab_test_stats(db, t)
+
+
+@app.delete("/api/ab-tests/{test_id}")
+def api_delete_ab_test(test_id: int, db: Session = Depends(get_db)):
+    t = db.query(AbTest).filter(AbTest.id == test_id).first()
+    if not t:
+        raise HTTPException(status_code=404, detail="A/B testi bulunamadı.")
+    db.delete(t)
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/ab-tests/{test_id}/apply-winner")
+def api_apply_ab_winner(test_id: int, payload: AbTestApplyWinner, db: Session = Depends(get_db)):
+    t = db.query(AbTest).filter(AbTest.id == test_id).first()
+    if not t:
+        raise HTTPException(status_code=404, detail="A/B testi bulunamadı.")
+    v = payload.variant.upper()
+    if v not in ("A", "B"):
+        raise HTTPException(status_code=400, detail="Varyant 'A' veya 'B' olmalı.")
+    win_subj = t.subject_a if v == "A" else t.subject_b
+    win_body = t.body_a if v == "A" else t.body_b
+
+    target_sector = payload.sector_key or (t.sector_key if t.sector_key != "all" else "all")
+    q = db.query(SectorTemplate).filter(SectorTemplate.step_day == 1)
+    if target_sector != "all":
+        q = q.filter(SectorTemplate.sector_key == target_sector)
+    updated = q.update({"subject": win_subj, "body": win_body}, synchronize_session=False)
+    t.status = "completed"
+    db.commit()
+    return {"ok": True, "updated_templates": updated, "variant": v}

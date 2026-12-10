@@ -1,0 +1,14 @@
+fastapi
+uvicorn
+sqlalchemy
+cryptography
+apscheduler
+openpyxl
+requests
+beautifulsoup4
+dnspython
+apify-client
+google-auth-oauthlib
+google-api-python-client
+python-multipart
+urllib3
