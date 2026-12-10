@@ -1,4 +1,4 @@
-"""BaretAI Cold Email Outreach, Unified Inbox & 6-Column CRM Tracking FastAPI Application."""
+"""Cold Email Outreach, Unified Inbox & 6-Column CRM Tracking FastAPI Application."""
 
 from __future__ import annotations
 
@@ -953,12 +953,9 @@ async def api_import_leads(
 
 @app.post("/api/leads/import-preset")
 def api_import_preset(db: Session = Depends(get_db)):
-    """One-click import of baretai_lead Top 35% + Karabük non-generic decision makers."""
+    """One-click import of generated Top 35% decision-maker spreadsheets from lead_engine/outputs."""
     root = BASE_DIR.parent / "lead_engine" / "outputs"
-    candidates = [
-        root / "baretai_lead" / "baretai_lead_karar_vericiler_top35.xlsx",
-        root / "karabuk" / "karabuk_karar_vericiler_top35.xlsx",
-    ]
+    candidates = sorted(root.glob("*/*_karar_vericiler_top35.xlsx")) if root.exists() else []
     results = []
     for p in candidates:
         if p.exists():

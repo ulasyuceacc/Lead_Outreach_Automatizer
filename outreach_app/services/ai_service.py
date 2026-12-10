@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import requests
 
-from ..config import load_gemini_api_key
+from ..config import BRAND_DOMAIN, BRAND_NAME, SENDER_NAME, load_gemini_api_key
 from .name_gender import resolve_hitap
 
 
@@ -31,8 +31,8 @@ def personalize_draft_with_gemini(
         "KESİN KURALLAR:\n"
         f"1. Konu satırını AYNEN koru: '{subject}'\n"
         f"2. İlk satır hitabı AYNEN şöyle olsun: 'Merhaba {hitap},'\n"
-        "3. Son imza bloğunu ('İyi çalışmalar,\\nUlaş Yüce\\nBaretAI.com') AYNEN koru.\n"
-        "4. E-postanın genel akışını ve BaretAI tanımını bozma; yalnızca şirketle ilgili orta paragrafta "
+        f"3. Son imza bloğunu ('İyi çalışmalar,\\n{SENDER_NAME}\\n{BRAND_DOMAIN}') AYNEN koru.\n"
+        f"4. E-postanın genel akışını ve {BRAND_NAME} tanımını bozma; yalnızca şirketle ilgili orta paragrafta "
         "(ve gerekirse 1 cümlede) verilen sektör/şehir/not bilgisinden somut 1 detay (ör. vinç filosu, şantiye, "
         "OSB üretimi, mekanik taahhüt, saha ekibi vb.) geçir.\n"
         "5. Asla yapay övgü ('yüksek müşteri memnuniyetinizi ilgiyle inceledik' gibi klişeler) yazma; "

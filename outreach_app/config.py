@@ -26,17 +26,28 @@ GMAIL_SCOPES = [
 ]
 
 
-def load_gemini_api_key() -> str:
-    """Optionally reuse GEMINI_API_KEY from environment or parent .env for AI personalization."""
-    val = os.environ.get("GEMINI_API_KEY", "").strip()
+def load_env_var(name: str, default: str = "") -> str:
+    """Read an environment variable from process env or local .env files."""
+    val = os.environ.get(name, "").strip()
     if val:
         return val
+    prefix = f"{name}="
     for env_file in (BASE_DIR / ".env", BASE_DIR.parent / ".env"):
         if env_file.exists():
             for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
                 line = line.strip()
-                if line.startswith("GEMINI_API_KEY="):
+                if line.startswith(prefix):
                     v = line.split("=", 1)[1].strip().strip('"').strip("'")
                     if v:
                         return v
-    return ""
+    return default
+
+
+def load_gemini_api_key() -> str:
+    """Optionally reuse GEMINI_API_KEY from environment or parent .env for AI personalization."""
+    return load_env_var("GEMINI_API_KEY", "")
+
+
+BRAND_NAME = load_env_var("OUTREACH_BRAND_NAME", "OutreachAI")
+BRAND_DOMAIN = load_env_var("OUTREACH_BRAND_DOMAIN", "example.com")
+SENDER_NAME = load_env_var("OUTREACH_SENDER_NAME", "Adınız Soyadınız")

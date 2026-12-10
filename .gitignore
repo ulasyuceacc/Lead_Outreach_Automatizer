@@ -8,6 +8,7 @@
 # Lead input/output directories & exported spreadsheets
 lead_engine/input/
 lead_engine/outputs/
+lead_engine/config.json
 lead_engine/config.backup.json
 outreach_app/data/
 *.db

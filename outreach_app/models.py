@@ -1,4 +1,4 @@
-"""SQLAlchemy ORM models for BaretAI Cold Email Outreach, Unified Inbox & CRM Tracking."""
+"""SQLAlchemy ORM models for Cold Email Outreach, Unified Inbox & CRM Tracking."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ class AppSetting(Base):
 
 
 class EmailAccount(Base):
-    """Connected baret.ai (or other) sender mailbox: Gmail OAuth2 API (primary) or SMTP/IMAP (fallback)."""
+    """Connected sender mailbox: Gmail OAuth2 API (primary) or SMTP/IMAP (fallback)."""
 
     __tablename__ = "email_accounts"
 
@@ -222,7 +222,7 @@ class DraftMessage(Base):
 
 
 class InboxMessage(Base):
-    """Unified Inbox message cache across all 5 baret.ai accounts."""
+    """Unified Inbox message cache across all connected email accounts."""
 
     __tablename__ = "inbox_messages"
     __table_args__ = (UniqueConstraint("account_id", "external_id", name="uq_account_external_msg"),)

@@ -121,7 +121,7 @@ def _pick_best_email_for_person(
     other_emails = [e for e in company_emails if e not in own_domain_emails]
     ordered_emails = own_domain_emails + other_emails
 
-    # 2a. Named direct email on company's own domain (e.g. m.ali@maselektrik.com, songul@maselektrik.com)
+    # 2a. Named direct email on company's own domain (e.g. m.ali@example.com, ahmet@example.com)
     generic_prefixes = ("info", "bilgi", "destek", "iletisim", "contact", "ofis", "office", "muhasebe", "satis", "servis")
     named_own = [e for e in own_domain_emails if not any(e.split("@", 1)[0].startswith(g) for g in generic_prefixes)]
     if named_own and person_name.startswith("("):
@@ -219,7 +219,7 @@ def build_decision_maker_list(
                     }
                 )
 
-        # C) Named personal emails on company's own domain (e.g. m.ali@maselektrik.com, songul@maselektrik.com)
+        # C) Named personal emails on company's own domain (e.g. m.ali@example.com, ahmet@example.com)
         generic_prefixes = ("info", "bilgi", "destek", "iletisim", "contact", "ofis", "office", "muhasebe", "satis", "servis")
         for oe in own_emails:
             local_part = oe.split("@", 1)[0]

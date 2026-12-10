@@ -348,7 +348,7 @@
           <input type="file" id="lead-file" accept=".csv,.xlsx" />
           <label class="muted"><input type="checkbox" id="exclude-generic" checked /> Genel e-postaları (info@, bilgi@) hariç tut</label>
           <button class="btn sm" onclick="uploadLeadFile()">↑ Dosyayı İçe Aktar</button>
-          <button class="btn secondary sm" onclick="importPresetFiles()">⚡ Hazır Dosyaları Yükle (baretai_lead + Karabük)</button>
+          <button class="btn secondary sm" onclick="importPresetFiles()">⚡ Hazır Çıktıları Yükle (lead_engine)</button>
         </div>
         <div id="leads-count-label" class="muted"></div>
       </div>
@@ -578,7 +578,7 @@
   <!-- TAB 6: HESAPLAR & AYARLAR -->
   <div id="tab-accounts" class="tab-pane">
     <div class="card">
-      <h3 style="margin-top:0;">Bağlı E-posta Hesapları (5 Adet baret.ai)</h3>
+      <h3 style="margin-top:0;">Bağlı E-posta Hesapları</h3>
       <div class="table-wrap" style="margin-bottom:14px;">
         <table>
           <thead>
@@ -617,8 +617,8 @@
         <div class="card" style="background:var(--panel-2); margin:0;">
           <h4 style="margin-top:0;">B) SMTP / IMAP — App Password (Yedek Yöntem)</h4>
           <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
-            <input id="smtp-email" placeholder="ornek@baret.ai" />
-            <input id="smtp-name" placeholder="Görünen Ad (ör. Ulaş Yüce)" />
+            <input id="smtp-email" placeholder="ornek@example.com" />
+            <input id="smtp-name" placeholder="Görünen Ad (ör. Adınız Soyadınız)" />
             <input id="smtp-pass" type="password" placeholder="Uygulama Şifresi (App Password)" />
             <input id="smtp-limit" type="number" value="20" placeholder="Günlük Limit" />
             <input id="smtp-host" value="smtp.gmail.com" placeholder="SMTP Host" />
@@ -703,7 +703,7 @@
     </div>
 
     <div class="card">
-      <h4 style="margin-top:0;">Hesap Bazlı Performans (5 baret.ai Hesabı)</h4>
+      <h4 style="margin-top:0;">Hesap Bazlı Performans</h4>
       <div class="table-wrap">
         <table>
           <thead>
@@ -1736,7 +1736,7 @@
     }
 
     if (!state.accounts.length) {
-      tb.innerHTML = `<tr><td colspan="6" class="muted">Henüz bağlı e-posta hesabı yok. Aşağıdan 5 baret.ai hesabınızı bağlayabilirsiniz.</td></tr>`;
+      tb.innerHTML = `<tr><td colspan="6" class="muted">Henüz bağlı e-posta hesabı yok. Aşağıdan gönderici e-posta hesaplarınızı bağlayabilirsiniz.</td></tr>`;
       return;
     }
     tb.innerHTML = state.accounts.map(a => `

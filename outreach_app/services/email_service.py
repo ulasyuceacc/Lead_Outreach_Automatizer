@@ -20,7 +20,7 @@ from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
 from sqlalchemy.orm import Session
 
-from ..config import APP_BASE_URL, GMAIL_SCOPES
+from ..config import APP_BASE_URL, BRAND_DOMAIN, GMAIL_SCOPES
 from ..crypto import decrypt_secret, encrypt_secret
 from ..models import DraftMessage, EmailAccount, InboxMessage, Lead, OutreachCampaign, VerifiedEmailCache
 from .settings_service import get_all_settings
@@ -190,7 +190,7 @@ def send_email_via_account(
     msg["From"] = formataddr((account.display_name or account.email, account.email))
     msg["Subject"] = subject
     msg["Date"] = formatdate(localtime=True)
-    msg_id_hdr = make_msgid(domain=account.email.split("@")[-1] if "@" in account.email else "baretai.site")
+    msg_id_hdr = make_msgid(domain=account.email.split("@")[-1] if "@" in account.email else BRAND_DOMAIN)
     msg["Message-ID"] = msg_id_hdr
     if in_reply_to:
         msg["In-Reply-To"] = in_reply_to

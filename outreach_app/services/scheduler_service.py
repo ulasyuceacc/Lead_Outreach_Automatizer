@@ -50,7 +50,7 @@ def reset_daily_counters_if_needed(db: Session) -> None:
 def pick_sender_account_for_company(db: Session, company_name: str) -> EmailAccount | None:
     """
     Pick an active sender account with lowest usage today,
-    preferring a DIFFERENT baret.ai account than other contacts already enrolled at the same company.
+    preferring a DIFFERENT sender account than other contacts already enrolled at the same company.
     """
     reset_daily_counters_if_needed(db)
     active_accounts = (
@@ -415,7 +415,7 @@ def count_day1_sent_today(db: Session, account_id: int) -> int:
 
 
 def send_draft_now(db: Session, draft_id: int, *, bypass_limit: bool = False) -> dict[str, Any]:
-    """Sends a single draft via its assigned baret.ai account (sticky thread) and updates campaign state."""
+    """Sends a single draft via its assigned sender account (sticky thread) and updates campaign state."""
     reset_daily_counters_if_needed(db)
     draft = db.query(DraftMessage).filter(DraftMessage.id == draft_id).first()
     if not draft:
@@ -446,7 +446,7 @@ def send_draft_now(db: Session, draft_id: int, *, bypass_limit: bool = False) ->
             draft.account_id = acc.id
             campaign.account_id = acc.id
     if not acc:
-        return {"ok": False, "error": "Bağlı aktif bir e-posta hesabı yok. Önce Hesaplar sekmesinden baret.ai hesabı bağlayın."}
+        return {"ok": False, "error": "Bağlı aktif bir e-posta hesabı yok. Önce Hesaplar sekmesinden bir e-posta hesabı bağlayın."}
     if not acc.is_active:
         return {"ok": False, "error": f"{acc.email} hesabı pasif durumda."}
     if not bypass_limit:

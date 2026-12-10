@@ -9,6 +9,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from ..config import BRAND_NAME, SENDER_NAME
 from ..models import AppSetting, SectorTemplate
 
 TR_TZ = timezone(timedelta(hours=3))
@@ -115,7 +116,7 @@ def _default_templates_data() -> list[dict[str, Any]]:
                 "subject": "Tanışma",
                 "body": (
                     "{Merhaba|Selamlar} {{hitap}},\n\n"
-                    "BaretAI olarak yapay zeka destekli saha ve operasyon otomasyonu sunan bir çözüm ortağıyız.\n\n"
+                    f"{BRAND_NAME} olarak yapay zeka destekli saha ve operasyon otomasyonu sunan bir çözüm ortağıyız.\n\n"
                     "Sahadan WhatsApp ile gelen fiş/ses kayıtlarının ve PDF faturaların saniyeler içinde işlenmesiyle "
                     "saha ile ön muhasebe arasındaki kopukluğu tek ekranda çözüyoruz. Satınalma süreçlerini hızlandırıp "
                     "projelerinizi ve masraflarınızı anlık takip edilebilir hale getiriyoruz.\n\n"
@@ -123,7 +124,7 @@ def _default_templates_data() -> list[dict[str, Any]]:
                     "tedarikçi faturalarını Excel ve WhatsApp gruplarından takip etmek ciddi zaman ve maliyet kaybı yaratıyor. "
                     "Bunu sizin için {kolaylaştırabiliriz|sadeleştirebiliriz}.\n\n"
                     "{15 dakikalık kısa bir online görüşmede|Kısa bir 15 dakikalık görüşmede} nerede kesişebileceğimizi konuşabilir miyiz?\n\n"
-                    "{İyi çalışmalar|Saygılarımla},\nUlaş Yüce\nBaretAI"
+                    f"{{İyi çalışmalar|Saygılarımla}},\n{SENDER_NAME}\n{BRAND_NAME}"
                 ),
             },
             {
@@ -139,7 +140,7 @@ def _default_templates_data() -> list[dict[str, Any]]:
                     "masraflarınızı nasıl takip edilebilir hale getirebileceğimizi 15 dakikalık kısa bir online görüşmede "
                     "anlatmayı çok isterim.\n\n"
                     "Takviminizde uygun bir aralık var mıdır?\n\n"
-                    "{İyi çalışmalar|Saygılarımla},\nUlaş Yüce\nBaretAI"
+                    f"{{İyi çalışmalar|Saygılarımla}},\n{SENDER_NAME}\n{BRAND_NAME}"
                 ),
             },
             {
@@ -151,7 +152,7 @@ def _default_templates_data() -> list[dict[str, Any]]:
                     "{Merhaba|Selamlar} {{hitap}},\n\n"
                     "Elle fatura, fiş, depo girişleri ve satınalma işlemleri sizde haftada kaç saat alıyor? "
                     "Kısaca rakamı yazarsanız size ne kadar zaman ve maliyet kazandırabileceğimizi hesaplayayım.\n\n"
-                    "{İyi çalışmalar|Saygılarımla},\nUlaş Yüce\nBaretAI"
+                    f"{{İyi çalışmalar|Saygılarımla}},\n{SENDER_NAME}\n{BRAND_NAME}"
                 ),
             },
             {
@@ -163,7 +164,7 @@ def _default_templates_data() -> list[dict[str, Any]]:
                     "{Merhaba|Selamlar} {{hitap}},\n\n"
                     "Son mesajım. Şu an gündeminizde değilse hiç sorun değil, listeden çıkarıyorum. "
                     "İleride lazım olursa her zaman buradayım.\n\n"
-                    "{İyi çalışmalar|Saygılarımla},\nUlaş Yüce\nBaretAI"
+                    f"{{İyi çalışmalar|Saygılarımla}},\n{SENDER_NAME}\n{BRAND_NAME}"
                 ),
             },
         ])
