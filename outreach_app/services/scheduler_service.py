@@ -442,7 +442,7 @@ def send_draft_now(db: Session, draft_id: int, *, bypass_limit: bool = False) ->
     if not campaign:
         return {"ok": False, "error": "İlgili takip kaydı bulunamadı."}
     if draft.step_day > 0 and (
-        campaign.stage in ("arsivlendi", "bounce") or campaign.sequence_status in ("archived", "bounced", "replied")
+        campaign.stage in ("arsivlendi", "bounce") or campaign.sequence_status in ("archived", "bounced", "replied", "unsubscribed")
     ):
         draft.status = "cancelled"
         draft.error_message = f"Kayıt '{campaign.stage}' durumunda olduğu için gönderilmedi."

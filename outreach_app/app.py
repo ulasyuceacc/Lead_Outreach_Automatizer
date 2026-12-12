@@ -169,6 +169,13 @@ class BulkSendRequest(BaseModel):
     clean_campaign: bool = False
 
 
+class SeedTestRequest(BaseModel):
+    to_emails: list[str]
+    account_id: int | None = None
+    subject: str = ""
+    body: str = ""
+
+
 class InboxReplyRequest(BaseModel):
     body: str
 
@@ -452,6 +459,62 @@ def update_account(account_id: int, payload: AccountUpdate, db: Session = Depend
         acc.signature = payload.signature
     db.commit()
     return {"ok": True}
+
+
+@app.post("/api/accounts/seed-test")
+def run_seed_test(payload: SeedTestRequest, db: Session = Depends(get_db)):
+    recipients = [e.strip().lower() for e in payload.to_emails if e and "@" in e.strip()]
+    if not recipients:
+        raise HTTPException(status_code=400, detail="En az 1 geçerli test e-posta adresi girin.")
+
+    if payload.account_id:
+        accounts = db.query(EmailAccount).filter(EmailAccount.id == payload.account_id, EmailAccount.is_active == True).all()  # noqa: E712
+    else:
+        accounts = db.query(EmailAccount).filter(EmailAccount.is_active == True).all()  # noqa: E712
+    if not accounts:
+        raise HTTPException(status_code=400, detail="Aktif gönderici hesap bulunamadı.")
+
+    subj_tpl = payload.subject.strip()
+    body_tpl = payload.body.strip()
+    if not subj_tpl or not body_tpl:
+        tpl = db.query(SectorTemplate).filter(SectorTemplate.sector_key == "genel", SectorTemplate.step_day == 1).first()
+        if tpl:
+            from .services.settings_service import render_template_text
+            sample_vars = {
+                "hitap": "Ahmet Bey",
+                "ad": "Ahmet",
+                "firma": "Örnek Firma A.Ş.",
+                "sektor": "genel",
+                "unvan": "Genel Müdür",
+            }
+            if not subj_tpl:
+                subj_tpl = render_template_text(tpl.subject, sample_vars)
+            if not body_tpl:
+                body_tpl = render_template_text(tpl.body, sample_vars)
+        if not subj_tpl:
+            subj_tpl = "Kısa bir merhaba"
+        if not body_tpl:
+            body_tpl = "Merhaba,\n\nBu bir teslimat ve gelen kutusu yerleşim testidir.\n\nİyi çalışmalar."
+
+    results = []
+    sent_cnt = 0
+    failed_cnt = 0
+    for acc in accounts:
+        for rcpt in recipients:
+            try:
+                res = send_email_via_account(
+                    acc,
+                    db,
+                    to_email=rcpt,
+                    subject=f"{subj_tpl}",
+                    body_text=body_tpl,
+                )
+                sent_cnt += 1
+                results.append({"account": acc.email, "to": rcpt, "ok": True, "message_id": res.get("gmail_message_id", "")})
+            except Exception as exc:
+                failed_cnt += 1
+                results.append({"account": acc.email, "to": rcpt, "ok": False, "error": str(exc)[:200]})
+    return {"ok": True, "sent": sent_cnt, "failed": failed_cnt, "results": results}
 
 
 @app.delete("/api/accounts/{account_id}")
