@@ -12,7 +12,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from ..models import AbTest, DraftMessage, EmailAccount, Lead, OutreachCampaign, SectorTemplate
-from .email_service import send_email_via_account, sync_account_inbox
+from .email_service import log_outbound_message, send_email_via_account, sync_account_inbox
 from .name_gender import resolve_hitap
 from .settings_service import (
     get_all_settings,
@@ -516,6 +516,17 @@ def send_draft_now(db: Session, draft_id: int, *, bypass_limit: bool = False) ->
         draft.gmail_message_id = result.get("gmail_message_id", "")
         draft.gmail_thread_id = result.get("gmail_thread_id", "")
         draft.error_message = ""
+
+        log_outbound_message(
+            db,
+            acc,
+            result,
+            to_email=draft.to_email,
+            subject=draft.subject,
+            body_text=draft.body,
+            thread_id=campaign.gmail_thread_id or "",
+            campaign_id=campaign.id,
+        )
 
         acc.sent_today += 1
         acc.sent_today_date = tr_today_str()
