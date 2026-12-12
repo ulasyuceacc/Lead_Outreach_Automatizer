@@ -148,7 +148,7 @@ class OutreachCampaign(Base):
     """
     6-Column Tracking Panel (Takip Paneli) record per contact:
     Ad, İşletme, Kanal, Son Mesaj Tarihi, Aşama, Sonraki Adım Tarihi
-    Stages: yazildi | cevap_geldi | gorusme | deneme | odeme | arsivlendi
+    Stages: yazildi | mail_gonderildi | cevap_geldi | cevap_verildi | gorusme | deneme | odeme | arsivlendi
     """
 
     __tablename__ = "outreach_campaigns"
@@ -166,7 +166,7 @@ class OutreachCampaign(Base):
     sector_key = Column(String(120), default="genel")
     channel = Column(String(50), default="Email", nullable=False)  # Email | WhatsApp | Telefon | LinkedIn
     last_message_at = Column(DateTime(timezone=True), nullable=True)
-    stage = Column(String(40), default="yazildi", nullable=False, index=True)  # yazildi | cevap_geldi | gorusme | deneme | odeme | arsivlendi
+    stage = Column(String(40), default="yazildi", nullable=False, index=True)  # yazildi | mail_gonderildi | cevap_geldi | cevap_verildi | gorusme | deneme | odeme | arsivlendi
     next_step_at = Column(DateTime(timezone=True), nullable=True, index=True)
 
     # Sequence state (Day 1 -> Day 3 -> Day 7 -> Day 12 -> Archive at Day 15)
