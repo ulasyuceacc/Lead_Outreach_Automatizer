@@ -29,6 +29,7 @@ from .services.scheduler_service import (
     cancel_bulk_send_job,
     enroll_leads_into_campaigns,
     generate_due_followup_drafts_and_archive,
+    get_auto_send_status,
     get_bulk_send_status,
     reset_daily_counters_if_needed,
     run_periodic_tick,
@@ -165,6 +166,7 @@ class DraftUpdate(BaseModel):
 
 class BulkSendRequest(BaseModel):
     draft_ids: list[int]
+    clean_campaign: bool = False
 
 
 class InboxReplyRequest(BaseModel):
@@ -738,6 +740,11 @@ def api_send_bulk_status():
     return get_bulk_send_status()
 
 
+@app.get("/api/auto-send/status")
+def api_auto_send_status(db: Session = Depends(get_db)):
+    return get_auto_send_status(db)
+
+
 @app.post("/api/drafts/send-bulk/cancel")
 def api_send_bulk_cancel():
     return cancel_bulk_send_job()
@@ -746,14 +753,40 @@ def api_send_bulk_cancel():
 @app.post("/api/drafts/delete-bulk")
 def api_delete_bulk_drafts(payload: BulkSendRequest, db: Session = Depends(get_db)):
     if not payload.draft_ids:
-        return {"deleted": 0}
-    deleted = (
+        return {"ok": True, "deleted": 0, "campaigns_cleaned": 0}
+    target_drafts = (
         db.query(DraftMessage)
         .filter(DraftMessage.id.in_(payload.draft_ids), DraftMessage.status != "sent")
+        .all()
+    )
+    if not target_drafts:
+        return {"ok": True, "deleted": 0, "campaigns_cleaned": 0}
+
+    campaign_ids = {d.campaign_id for d in target_drafts if d.campaign_id is not None}
+    draft_ids_to_delete = [d.id for d in target_drafts]
+    deleted = (
+        db.query(DraftMessage)
+        .filter(DraftMessage.id.in_(draft_ids_to_delete))
         .delete(synchronize_session=False)
     )
+
+    campaigns_cleaned = 0
+    if payload.clean_campaign and campaign_ids:
+        campaigns = db.query(OutreachCampaign).filter(OutreachCampaign.id.in_(campaign_ids)).all()
+        lead_ids = [c.lead_id for c in campaigns if c.lead_id is not None]
+        if lead_ids:
+            db.query(Lead).filter(Lead.id.in_(lead_ids)).update(
+                {"is_enrolled": False}, synchronize_session=False
+            )
+        db.query(InboxMessage).filter(InboxMessage.campaign_id.in_(campaign_ids)).update(
+            {"campaign_id": None}, synchronize_session=False
+        )
+        for camp in campaigns:
+            db.delete(camp)
+            campaigns_cleaned += 1
+
     db.commit()
-    return {"ok": True, "deleted": deleted}
+    return {"ok": True, "deleted": deleted, "campaigns_cleaned": campaigns_cleaned}
 
 
 @app.post("/api/drafts/{draft_id}/ai-personalize")
