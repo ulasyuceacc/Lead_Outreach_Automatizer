@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from apscheduler.schedulers.background import BackgroundScheduler
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse
 from googleapiclient.discovery import build
 from pydantic import BaseModel
@@ -23,7 +23,13 @@ from .crypto import encrypt_secret
 from .database import Base, SessionLocal, engine, get_db
 from .models import AbTest, DraftMessage, EmailAccount, InboxMessage, Lead, OutreachCampaign, SectorTemplate, VerifiedEmailCache
 from .services.ai_service import personalize_draft_with_gemini
-from .services.email_service import build_google_oauth_flow, log_outbound_message, send_email_via_account, sync_account_inbox
+from .services.email_service import (
+    backfill_conversations,
+    build_google_oauth_flow,
+    log_outbound_message,
+    send_email_via_account,
+    sync_account_inbox,
+)
 from .services.import_service import import_leads_from_bytes, import_leads_from_path
 from .services.scheduler_service import (
     cancel_bulk_send_job,
@@ -95,6 +101,11 @@ async def lifespan(_app: FastAPI):
     try:
         ensure_seed_data(db)
         reset_daily_counters_if_needed(db)
+        try:
+            backfill_conversations(db)
+        except Exception as exc:  # noqa: BLE001
+            db.rollback()
+            print(f"[startup] Konuşma geçmişi onarılamadı: {exc!r}")
     finally:
         db.close()
 
@@ -674,7 +685,7 @@ def update_tracking(campaign_id: int, payload: CampaignUpdate, db: Session = Dep
         c.channel = payload.channel
     if payload.stage is not None:
         c.stage = payload.stage
-        if payload.stage in ("cevap_geldi", "gorusme", "deneme", "odeme"):
+        if payload.stage in ("cevap_geldi", "cevap_verildi", "gorusme", "deneme", "odeme"):
             c.sequence_status = "replied"
             db.query(DraftMessage).filter(
                 DraftMessage.campaign_id == c.id, DraftMessage.status == "draft"
@@ -930,28 +941,175 @@ def list_inbox(
 
     rows = query.order_by(InboxMessage.received_at.desc()).limit(200).all()
     acc_map = {a.id: a.email for a in db.query(EmailAccount).all()}
-    return [
-        {
-            "id": m.id,
-            "account_id": m.account_id,
-            "account_email": acc_map.get(m.account_id, ""),
-            "thread_id": m.thread_id,
-            "from_email": m.from_email,
-            "from_name": m.from_name,
-            "to_email": m.to_email,
-            "subject": m.subject,
-            "snippet": m.snippet,
-            "body_text": m.body_text,
-            "received_at": m.received_at.isoformat() if m.received_at else None,
-            "is_read": m.is_read,
-            "is_outbound": m.is_outbound,
-            "campaign_id": m.campaign_id,
-            "is_campaign_reply": m.is_campaign_reply,
-            "is_bounce": m.is_bounce,
-            "is_auto_reply": m.is_auto_reply,
-        }
-        for m in rows
+    return [_inbox_row(m, acc_map) for m in rows]
+
+
+def _inbox_row(m: InboxMessage, acc_map: dict[int, str]) -> dict:
+    return {
+        "id": m.id,
+        "account_id": m.account_id,
+        "account_email": acc_map.get(m.account_id, ""),
+        "thread_id": m.thread_id,
+        "from_email": m.from_email,
+        "from_name": m.from_name,
+        "to_email": m.to_email,
+        "subject": m.subject,
+        "snippet": m.snippet,
+        "body_text": m.body_text,
+        "received_at": _iso_utc(m.received_at),
+        "is_read": m.is_read,
+        "is_outbound": m.is_outbound,
+        "campaign_id": m.campaign_id,
+        "is_campaign_reply": m.is_campaign_reply,
+        "is_bounce": m.is_bounce,
+        "is_auto_reply": m.is_auto_reply,
+    }
+
+
+def _iso_utc(dt: datetime | None) -> str | None:
+    """Stored datetimes are UTC but come back naive from SQLite; mark them as UTC for the browser."""
+    if not dt:
+        return None
+    return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).isoformat()
+
+
+def _sort_key(m: InboxMessage) -> datetime:
+    dt = m.received_at or datetime.min
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+@app.get("/api/inbox/conversations")
+def list_conversations(
+    account_id: int | None = Query(None),
+    q: str = Query(""),
+    db: Session = Depends(get_db),
+):
+    """One entry per campaign that got at least one real reply: the full back-and-forth lives in it."""
+    camp_ids = [
+        cid
+        for (cid,) in db.query(InboxMessage.campaign_id)
+        .filter(
+            InboxMessage.is_campaign_reply == True,  # noqa: E712
+            InboxMessage.is_discarded == False,  # noqa: E712
+            InboxMessage.campaign_id.isnot(None),
+        )
+        .distinct()
+        .all()
     ]
+    if not camp_ids:
+        return []
+    camps = {c.id: c for c in db.query(OutreachCampaign).filter(OutreachCampaign.id.in_(camp_ids)).all()}
+    acc_map = {a.id: a.email for a in db.query(EmailAccount).all()}
+    msgs_by_camp: dict[int, list[InboxMessage]] = {}
+    for m in (
+        db.query(InboxMessage)
+        .filter(InboxMessage.campaign_id.in_(camp_ids), InboxMessage.is_discarded == False)  # noqa: E712
+        .all()
+    ):
+        msgs_by_camp.setdefault(m.campaign_id, []).append(m)
+
+    needle = q.strip().lower()
+    out = []
+    for cid, msgs in msgs_by_camp.items():
+        c = camps.get(cid)
+        if not c or not msgs:
+            continue
+        msgs.sort(key=_sort_key)
+        last = msgs[-1]
+        if account_id and not any(m.account_id == account_id for m in msgs):
+            continue
+        if needle:
+            hay = " ".join(
+                [c.contact_name or "", c.contact_email or "", c.company_name or ""]
+                + [m.subject or "" for m in msgs]
+            ).lower()
+            if needle not in hay:
+                continue
+        out.append(
+            {
+                "campaign_id": cid,
+                "contact_name": c.contact_name,
+                "contact_email": c.contact_email,
+                "company_name": c.company_name,
+                "stage": c.stage,
+                "account_email": acc_map.get(last.account_id, ""),
+                "last_at": _iso_utc(last.received_at),
+                "last_subject": last.subject,
+                "last_snippet": (last.snippet or last.body_text or "")[:140],
+                "last_is_outbound": bool(last.is_outbound),
+                "message_count": len(msgs),
+                "unread_count": sum(1 for m in msgs if not m.is_read and not m.is_outbound),
+            }
+        )
+    out.sort(key=lambda x: x["last_at"] or "", reverse=True)
+    return out
+
+
+@app.get("/api/inbox/conversation")
+def get_conversation(
+    campaign_id: int | None = Query(None),
+    msg_id: int | None = Query(None),
+    db: Session = Depends(get_db),
+):
+    """Whole conversation, oldest first: by campaign when known, otherwise by mail thread."""
+    acc_map = {a.id: a.email for a in db.query(EmailAccount).all()}
+    msgs: list[InboxMessage] = []
+    if not campaign_id and msg_id:
+        anchor = db.query(InboxMessage).filter(InboxMessage.id == msg_id).first()
+        if not anchor:
+            raise HTTPException(status_code=404, detail="Mesaj bulunamadı.")
+        if anchor.campaign_id:
+            campaign_id = anchor.campaign_id
+        else:
+            keys = {k for k in (anchor.thread_id, anchor.message_id_header) if k}
+            if keys:
+                msgs = (
+                    db.query(InboxMessage)
+                    .filter(
+                        InboxMessage.account_id == anchor.account_id,
+                        InboxMessage.is_discarded == False,  # noqa: E712
+                        or_(InboxMessage.thread_id.in_(keys), InboxMessage.message_id_header.in_(keys)),
+                    )
+                    .all()
+                )
+            if anchor not in msgs:
+                msgs.append(anchor)
+    camp = None
+    if campaign_id:
+        camp = db.query(OutreachCampaign).filter(OutreachCampaign.id == campaign_id).first()
+        msgs = (
+            db.query(InboxMessage)
+            .filter(InboxMessage.campaign_id == campaign_id, InboxMessage.is_discarded == False)  # noqa: E712
+            .all()
+        )
+    if not msgs and not camp:
+        raise HTTPException(status_code=404, detail="Konuşma bulunamadı.")
+    msgs.sort(key=_sort_key)
+    return {
+        "campaign": (
+            {
+                "id": camp.id,
+                "contact_name": camp.contact_name,
+                "contact_email": camp.contact_email,
+                "company_name": camp.company_name,
+                "stage": camp.stage,
+                "account_email": acc_map.get(camp.account_id, ""),
+            }
+            if camp
+            else None
+        ),
+        "messages": [_inbox_row(m, acc_map) for m in msgs],
+    }
+
+
+@app.post("/api/inbox/conversation/mark-read")
+def mark_conversation_read(ids: list[int] = Body(..., embed=True), db: Session = Depends(get_db)):
+    if ids:
+        db.query(InboxMessage).filter(InboxMessage.id.in_(ids)).update(
+            {"is_read": True}, synchronize_session=False
+        )
+        db.commit()
+    return {"ok": True}
 
 
 @app.post("/api/inbox/sync-all")
@@ -1240,7 +1398,7 @@ def api_reports_overview(db: Session = Depends(get_db)):
     total_sent = len(sent_drafts)
     replied_campaigns = [
         c for c in campaigns
-        if c.sequence_status == "replied" or c.stage in ("cevap_geldi", "gorusme", "deneme", "odeme")
+        if c.sequence_status == "replied" or c.stage in ("cevap_geldi", "cevap_verildi", "gorusme", "deneme", "odeme")
     ]
     bounced_campaigns = [c for c in campaigns if c.sequence_status == "bounced"]
     contacted_campaigns = [c for c in campaigns if c.current_step_day >= 1 or c.last_message_at is not None]
@@ -1249,7 +1407,7 @@ def api_reports_overview(db: Session = Depends(get_db)):
     reply_rate = round((len(replied_campaigns) / denom_reply) * 100, 1) if contacted_campaigns else 0.0
     bounce_rate = round((len(bounced_campaigns) / max(1, total_sent)) * 100, 1) if total_sent else 0.0
 
-    stage_order = ["yazildi", "mail_gonderildi", "cevap_geldi", "gorusme", "deneme", "odeme", "bounce", "arsivlendi"]
+    stage_order = ["yazildi", "mail_gonderildi", "cevap_geldi", "cevap_verildi", "gorusme", "deneme", "odeme", "bounce", "arsivlendi"]
     stage_cnt = Counter(c.stage for c in campaigns)
     stages = [{"stage": s, "count": stage_cnt.get(s, 0)} for s in stage_order]
 
@@ -1297,7 +1455,7 @@ def api_reports_overview(db: Session = Depends(get_db)):
         if sk not in sector_stats:
             sector_stats[sk] = {"total": 0, "replied": 0, "meetings": 0, "trials": 0, "paid": 0}
         sector_stats[sk]["total"] += 1
-        if c.sequence_status == "replied" or c.stage in ("cevap_geldi", "gorusme", "deneme", "odeme"):
+        if c.sequence_status == "replied" or c.stage in ("cevap_geldi", "cevap_verildi", "gorusme", "deneme", "odeme"):
             sector_stats[sk]["replied"] += 1
         if c.stage == "gorusme":
             sector_stats[sk]["meetings"] += 1
@@ -1463,7 +1621,7 @@ def _compute_ab_test_stats(db: Session, test: AbTest) -> dict[str, Any]:
             continue
         if c.sequence_status == "bounced":
             stats[v]["bounced"] += 1
-        if c.sequence_status == "replied" or c.stage in ("cevap_geldi", "gorusme", "deneme", "odeme"):
+        if c.sequence_status == "replied" or c.stage in ("cevap_geldi", "cevap_verildi", "gorusme", "deneme", "odeme"):
             stats[v]["replied"] += 1
         if c.stage == "gorusme":
             stats[v]["meetings"] += 1
