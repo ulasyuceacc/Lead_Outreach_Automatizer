@@ -9,7 +9,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from ..config import BRAND_NAME, SENDER_NAME
+from ..config import BRAND_NAME, NOTIFY_EMAIL, SENDER_NAME
 from ..models import AppSetting, SectorTemplate
 
 TR_TZ = timezone(timedelta(hours=3))
@@ -30,6 +30,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "google_client_id": "",
     "google_client_secret": "",
     "millionverifier_api_key": "",
+    "reply_notify_enabled": "true",        # Kampanya yanıtı gelince bildirim e-postası gönder
+    "reply_notify_email": NOTIFY_EMAIL,    # Boş = .env OUTREACH_NOTIFY_EMAIL kullanılır
 }
 
 SECTOR_CATALOG = [

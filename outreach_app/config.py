@@ -51,3 +51,5 @@ def load_gemini_api_key() -> str:
 BRAND_NAME = load_env_var("OUTREACH_BRAND_NAME", "OutreachAI")
 BRAND_DOMAIN = load_env_var("OUTREACH_BRAND_DOMAIN", "example.com")
 SENDER_NAME = load_env_var("OUTREACH_SENDER_NAME", "Adınız Soyadınız")
+# Address that gets a notifier email whenever a campaign reply arrives (overridable in UI settings)
+NOTIFY_EMAIL = load_env_var("OUTREACH_NOTIFY_EMAIL", "")

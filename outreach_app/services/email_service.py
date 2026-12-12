@@ -6,9 +6,10 @@ import base64
 import email as py_email
 import imaplib
 import json
+import logging
 import re
 import smtplib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.header import decode_header
 from email.mime.text import MIMEText
 from email.utils import formataddr, formatdate, make_msgid, parseaddr, parsedate_to_datetime
@@ -20,10 +21,15 @@ from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
 from sqlalchemy.orm import Session
 
-from ..config import APP_BASE_URL, BRAND_DOMAIN, GMAIL_SCOPES
+from ..config import APP_BASE_URL, BRAND_DOMAIN, GMAIL_SCOPES, NOTIFY_EMAIL
 from ..crypto import decrypt_secret, encrypt_secret
 from ..models import DraftMessage, EmailAccount, InboxMessage, Lead, OutreachCampaign, VerifiedEmailCache
 from .settings_service import get_all_settings
+
+logger = logging.getLogger(__name__)
+
+NOTIFIER_HEADER = "X-Outreach-Notifier"
+REPLY_NOTIFY_MAX_AGE_HOURS = 48
 
 
 BOUNCE_SENDERS = (
@@ -180,19 +186,23 @@ def send_email_via_account(
     body_text: str,
     thread_id: str = "",
     in_reply_to: str = "",
+    internal_notification: bool = False,
 ) -> dict[str, str]:
     """
     Sends an email using either Gmail OAuth2 API (preserving threadId) or SMTP fallback.
     Returns {'gmail_message_id', 'gmail_thread_id', 'message_id_header'}.
+    internal_notification: plain system mail (no signature/footer/List-Unsubscribe), tagged with
+    NOTIFIER_HEADER so inbox/sent syncs never store it.
     """
     full_body = body_text.rstrip()
-    if account.signature and account.signature.strip():
-        full_body += f"\n\n--\n{account.signature.strip()}"
+    if not internal_notification:
+        if account.signature and account.signature.strip():
+            full_body += f"\n\n--\n{account.signature.strip()}"
 
-    settings = get_all_settings(db)
-    footer = settings.get("opt_out_footer", "").strip()
-    if footer and footer.lower() not in full_body.lower():
-        full_body += f"\n\n{footer}"
+        settings = get_all_settings(db)
+        footer = settings.get("opt_out_footer", "").strip()
+        if footer and footer.lower() not in full_body.lower():
+            full_body += f"\n\n{footer}"
 
     msg = MIMEText(full_body, "plain", "utf-8")
     msg["To"] = to_email
@@ -203,7 +213,10 @@ def send_email_via_account(
     msg["Message-ID"] = msg_id_hdr
     # RFC 2369 one-click-friendly opt-out: Gmail/Outlook show an "Unsubscribe" link that sends
     # an email with subject "unsubscribe" back to this sender; inbox sync then stops the sequence.
-    msg["List-Unsubscribe"] = f"<mailto:{account.email}?subject=unsubscribe>"
+    if internal_notification:
+        msg[NOTIFIER_HEADER] = "reply"
+    else:
+        msg["List-Unsubscribe"] = f"<mailto:{account.email}?subject=unsubscribe>"
     if in_reply_to:
         msg["In-Reply-To"] = in_reply_to
         msg["References"] = in_reply_to
@@ -274,6 +287,8 @@ def _process_incoming_message(
     headers: dict[str, str],
 ) -> bool:
     """Stores message in InboxMessage and triggers reply/bounce state update on matching campaign."""
+    if any(k.lower() == NOTIFIER_HEADER.lower() for k in headers):
+        return False  # our own reply-notifier mail (seen in Sent folder or a connected inbox)
     exists = (
         db.query(InboxMessage)
         .filter(InboxMessage.account_id == account.id, InboxMessage.external_id == external_id)
@@ -281,6 +296,14 @@ def _process_incoming_message(
     )
     if exists:
         return False
+    if message_id_header:
+        dup = (
+            db.query(InboxMessage)
+            .filter(InboxMessage.account_id == account.id, InboxMessage.message_id_header == message_id_header)
+            .first()
+        )
+        if dup:
+            return False
 
     is_outbound = from_email.lower().strip() == account.email.lower().strip()
     is_bounce, is_auto_reply = (False, False) if is_outbound else classify_incoming_email(
@@ -405,7 +428,163 @@ def _process_incoming_message(
             ).update({"status": "cancelled", "error_message": "Cevap geldiği için otomatik takip durduruldu"})
 
     db.commit()
+
+    if is_campaign_reply and matched_campaign:
+        _notify_campaign_reply(db, account, msg_row, matched_campaign)
     return True
+
+
+def _notify_campaign_reply(
+    db: Session, account: EmailAccount, msg: InboxMessage, campaign: OutreachCampaign
+) -> None:
+    """Best-effort notifier email to the configured address when a campaign reply arrives.
+    Never raises: a failed notification must not break inbox sync."""
+    try:
+        settings = get_all_settings(db)
+        if settings.get("reply_notify_enabled", "true").lower() != "true":
+            return
+        to_addr = (settings.get("reply_notify_email") or NOTIFY_EMAIL or "").strip()
+        if not to_addr or "@" not in to_addr:
+            return
+        received = msg.received_at
+        if received and received.tzinfo is None:
+            received = received.replace(tzinfo=timezone.utc)
+        # Skip old replies pulled in by a first sync of a newly connected account (avoid a burst)
+        if received and datetime.now(timezone.utc) - received > timedelta(hours=REPLY_NOTIFY_MAX_AGE_HOURS):
+            return
+        tr_time = (received or datetime.now(timezone.utc)).astimezone(timezone(timedelta(hours=3)))
+        who = msg.from_name or msg.from_email
+        company = campaign.company_name or ""
+        subject = f"🔔 Kampanya yanıtı: {who}" + (f" ({company})" if company else "")
+        excerpt = (msg.body_text or msg.snippet or "").strip()
+        if len(excerpt) > 1500:
+            excerpt = excerpt[:1500] + "…"
+        body = (
+            "Bir kampanyaya yanıt geldi. Takip sekansı otomatik olarak durduruldu.\n\n"
+            f"Kimden : {who} <{msg.from_email}>\n"
+            f"Şirket : {company or '—'}\n"
+            f"Hesap  : {account.email}\n"
+            f"Konu   : {msg.subject}\n"
+            f"Zaman  : {tr_time.strftime('%d.%m.%Y %H:%M')} (TR)\n\n"
+            "--- Mesaj ---\n"
+            f"{excerpt}\n\n"
+            f"Panelde yanıtla: {APP_BASE_URL}  (3. Gelen Kutusu → Kampanya Yanıtları)"
+        )
+        send_email_via_account(account, db, to_email=to_addr, subject=subject, body_text=body, internal_notification=True)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[reply-notifier] Bildirim gönderilemedi (%s): %s", account.email, exc)
+
+
+def log_outbound_message(
+    db: Session,
+    account: EmailAccount,
+    sent: dict[str, str],
+    *,
+    to_email: str,
+    subject: str,
+    body_text: str,
+    thread_id: str = "",
+    campaign_id: int | None = None,
+) -> None:
+    """Records a mail sent from the panel in the unified inbox (Giden) right away.
+    Later Sent-folder syncs skip it via external_id / Message-ID dedup."""
+    now = datetime.now(timezone.utc)
+    db.add(
+        InboxMessage(
+            account_id=account.id,
+            external_id=sent.get("gmail_message_id") or f"out-{now.timestamp()}",
+            thread_id=sent.get("gmail_thread_id") or thread_id or "",
+            message_id_header=sent.get("message_id_header", ""),
+            from_email=account.email.lower().strip(),
+            from_name=account.display_name or account.email,
+            to_email=(to_email or "").lower().strip(),
+            subject=subject,
+            snippet=body_text[:220],
+            body_text=body_text[:15000],
+            received_at=now,
+            is_read=True,
+            is_outbound=True,
+            campaign_id=campaign_id,
+        )
+    )
+
+
+def _find_imap_sent_folder(imap: imaplib.IMAP4_SSL) -> str:
+    """Locate the Sent folder via the RFC 6154 \\Sent flag (works for localized Gmail folder names)."""
+    try:
+        typ, folders = imap.list()
+    except Exception:
+        return ""
+    if typ != "OK" or not folders:
+        return ""
+    for raw in folders:
+        line = raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw)
+        if "\\Sent" in line:
+            m = re.search(r'"([^"]+)"\s*$', line) or re.search(r"(\S+)\s*$", line)
+            if m:
+                return m.group(1)
+    return ""
+
+
+def _sync_imap_sent_folder(
+    imap: imaplib.IMAP4_SSL, folder: str, account: EmailAccount, db: Session, max_messages: int
+) -> int:
+    new_count = 0
+    typ, _ = imap.select(f'"{folder}"', readonly=True)
+    if typ != "OK":
+        return 0
+    typ, data = imap.uid("search", None, "ALL")
+    if typ != "OK" or not data or not data[0]:
+        return 0
+    for uid_b in reversed(data[0].split()[-max_messages:]):
+        ext_id = "sent-" + uid_b.decode("utf-8", errors="ignore")
+        if (
+            db.query(InboxMessage)
+            .filter(InboxMessage.account_id == account.id, InboxMessage.external_id == ext_id)
+            .first()
+        ):
+            continue
+        t2, msg_data = imap.uid("fetch", uid_b, "(BODY.PEEK[])")
+        if t2 != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
+            continue
+        raw_msg = py_email.message_from_bytes(msg_data[0][1])
+        from_name, from_email = parseaddr(_decode_mime_header(raw_msg.get("From", "")))
+        _, to_email = parseaddr(_decode_mime_header(raw_msg.get("To", "")))
+        subject = _decode_mime_header(raw_msg.get("Subject", "(Konu yok)"))
+        try:
+            dt = parsedate_to_datetime(raw_msg.get("Date", ""))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            dt = datetime.now(timezone.utc)
+        body_text = ""
+        if raw_msg.is_multipart():
+            for part in raw_msg.walk():
+                if part.get_content_type() == "text/plain" and "attachment" not in str(part.get("Content-Disposition") or "").lower():
+                    pb = part.get_payload(decode=True)
+                    if pb:
+                        body_text += pb.decode(part.get_content_charset() or "utf-8", errors="replace")
+        else:
+            pb = raw_msg.get_payload(decode=True)
+            if pb:
+                body_text = pb.decode(raw_msg.get_content_charset() or "utf-8", errors="replace")
+        if _process_incoming_message(
+            db,
+            account,
+            external_id=ext_id,
+            thread_id="",
+            message_id_header=raw_msg.get("Message-ID", "") or "",
+            from_email=from_email or account.email,
+            from_name=from_name or account.display_name or account.email,
+            to_email=to_email or "",
+            subject=subject,
+            snippet=body_text[:220],
+            body_text=body_text,
+            received_at=dt,
+            headers={k: str(v) for k, v in raw_msg.items()},
+        ):
+            new_count += 1
+    return new_count
 
 
 def sync_account_inbox(account: EmailAccount, db: Session, max_messages: int = 35) -> dict[str, Any]:
@@ -414,13 +593,16 @@ def sync_account_inbox(account: EmailAccount, db: Session, max_messages: int = 3
     try:
         if account.provider == "gmail_oauth":
             service = _get_gmail_service(account, db)
-            res = (
-                service.users()
-                .messages()
-                .list(userId="me", labelIds=["INBOX"], maxResults=max_messages)
-                .execute()
-            )
-            for item in res.get("messages") or []:
+            items: list[dict[str, Any]] = []
+            for label in ("INBOX", "SENT"):
+                res = (
+                    service.users()
+                    .messages()
+                    .list(userId="me", labelIds=[label], maxResults=max_messages)
+                    .execute()
+                )
+                items.extend(res.get("messages") or [])
+            for item in items:
                 msg_id = item["id"]
                 exists = (
                     db.query(InboxMessage)
@@ -533,6 +715,11 @@ def sync_account_inbox(account: EmailAccount, db: Session, max_messages: int = 3
                             headers=hdrs,
                         ):
                             new_count += 1
+
+                # Sent folder (outbound mails: sequence sends, panel replies, mails sent from Gmail web)
+                sent_folder = _find_imap_sent_folder(imap)
+                if sent_folder:
+                    new_count += _sync_imap_sent_folder(imap, sent_folder, account, db, max_messages)
 
         account.last_sync_at = datetime.now(timezone.utc)
         account.status_message = f"Bağlı (Son senkron: +{new_count} yeni)"
