@@ -34,6 +34,15 @@ BOUNCE_KEYWORDS = (
     "address not found", "message not delivered", "550 ", "user unknown",
     "mailbox unavailable", "teslim edilemedi", "iletilmedi",
 )
+UNSUBSCRIBE_SUBJECT_RE = re.compile(
+    r"^\s*(re:\s*)?(unsubscribe|abonelikten\s+çık|listeden\s+çıkar)\b", re.IGNORECASE
+)
+
+
+def is_unsubscribe_request(subject: str) -> bool:
+    return bool(UNSUBSCRIBE_SUBJECT_RE.search(subject or ""))
+
+
 AUTO_REPLY_KEYWORDS = (
     "out of office", "automatic reply", "auto-reply", "autoreply", "vacation",
     "otomatik yanıt", "otomatik cevap", "ofis dışındayım", "izinliyim", "yıllık izinde",
@@ -192,6 +201,9 @@ def send_email_via_account(
     msg["Date"] = formatdate(localtime=True)
     msg_id_hdr = make_msgid(domain=account.email.split("@")[-1] if "@" in account.email else BRAND_DOMAIN)
     msg["Message-ID"] = msg_id_hdr
+    # RFC 2369 one-click-friendly opt-out: Gmail/Outlook show an "Unsubscribe" link that sends
+    # an email with subject "unsubscribe" back to this sender; inbox sync then stops the sequence.
+    msg["List-Unsubscribe"] = f"<mailto:{account.email}?subject=unsubscribe>"
     if in_reply_to:
         msg["In-Reply-To"] = in_reply_to
         msg["References"] = in_reply_to
@@ -302,7 +314,10 @@ def _process_incoming_message(
                     matched_campaign = mc
                     break
 
-    is_campaign_reply = bool(matched_campaign and not is_outbound and not is_bounce and not is_auto_reply)
+    is_unsubscribe = bool(matched_campaign and not is_outbound and not is_bounce and is_unsubscribe_request(subject))
+    is_campaign_reply = bool(
+        matched_campaign and not is_outbound and not is_bounce and not is_auto_reply and not is_unsubscribe
+    )
 
     msg_row = InboxMessage(
         account_id=account.id,
@@ -366,6 +381,18 @@ def _process_incoming_message(
                             verified_at=datetime.now(timezone.utc),
                         )
                     )
+        elif is_unsubscribe:
+            # Recipient clicked "Unsubscribe" (List-Unsubscribe mailto) -> stop sequence permanently
+            matched_campaign.sequence_status = "unsubscribed"
+            matched_campaign.stage = "arsivlendi"
+            matched_campaign.next_step_at = None
+            matched_campaign.notes = (
+                (matched_campaign.notes + "\n" if matched_campaign.notes else "")
+                + f"[ABONELİKTEN ÇIKTI] Alıcı listeden çıkmak istedi ({received_at.strftime('%Y-%m-%d %H:%M')})"
+            )
+            db.query(DraftMessage).filter(
+                DraftMessage.campaign_id == matched_campaign.id, DraftMessage.status == "draft"
+            ).update({"status": "cancelled", "error_message": "Alıcı abonelikten çıktığı için iptal edildi"})
         elif is_campaign_reply:
             # Real reply detected! Stop Day 3/7/12 follow-ups & move to 'cevap_geldi' (unless already past it)
             matched_campaign.sequence_status = "replied"

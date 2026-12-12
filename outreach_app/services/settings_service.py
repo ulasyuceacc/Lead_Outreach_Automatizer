@@ -23,7 +23,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "min_jitter_seconds": "180",           # 3 dk
     "max_jitter_seconds": "420",           # 7 dk
     "default_daily_limit": "20",
-    "daily_new_leads_limit": "2",          # Warm-up ilk 1-2 hafta: hesap başına 2 yeni adres/gün (Instantly ile uyumlu)
+    "daily_new_leads_limit": "3",          # Hesap başına günlük yeni adres (1. Gün) limiti
     "inbox_sync_interval_minutes": "5",
     "archive_after_day12_days": "3",       # 12. gün gönderiminden 3 gün sonra arşivle
     "opt_out_footer": "",                  # Boş = 1-e-1 doğal görünüm (toplu mail sinyali vermez)

@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from ..models import AbTest, DraftMessage, EmailAccount, Lead, OutreachCampaign, SectorTemplate
@@ -69,16 +70,30 @@ def pick_sender_account_for_company(db: Session, company_name: str) -> EmailAcco
         .all()
     }
 
-    # Prefer accounts with remaining daily capacity
-    with_capacity = [a for a in active_accounts if a.sent_today < a.daily_limit]
-    pool = with_capacity if with_capacity else active_accounts
-
     # Prefer accounts NOT already used for this company
-    unused_for_comp = [a for a in pool if a.id not in used_for_company]
-    candidates = unused_for_comp if unused_for_comp else pool
+    unused_for_comp = [a for a in active_accounts if a.id not in used_for_company]
+    candidates = unused_for_comp if unused_for_comp else active_accounts
 
-    candidates.sort(key=lambda a: (a.sent_today / max(1, a.daily_limit), a.sent_today, a.id))
+    # Balance by queued (unsent) workload + today's sends, so a bulk enroll is spread
+    # evenly across ALL accounts instead of piling onto the one with the lowest sent_today.
+    db.flush()
+    pending_by_acc = {
+        acc_id: cnt
+        for acc_id, cnt in db.query(DraftMessage.account_id, func.count(DraftMessage.id))
+        .filter(DraftMessage.status == "draft", DraftMessage.account_id.isnot(None))
+        .group_by(DraftMessage.account_id)
+        .all()
+    }
+    candidates.sort(key=lambda a: (pending_by_acc.get(a.id, 0) + a.sent_today, a.sent_today, a.id))
     return candidates[0]
+
+
+def _reassign_day1_draft(db: Session, draft: DraftMessage, acc: EmailAccount) -> None:
+    """Move an unsent Day-1 draft (no thread yet) to another sender account."""
+    draft.account_id = acc.id
+    camp = db.query(OutreachCampaign).filter(OutreachCampaign.id == draft.campaign_id).first()
+    if camp and not camp.gmail_thread_id:
+        camp.account_id = acc.id
 
 
 def get_template_for_step(db: Session, sector_key: str, step_day: int) -> SectorTemplate | None:
@@ -427,7 +442,7 @@ def send_draft_now(db: Session, draft_id: int, *, bypass_limit: bool = False) ->
     if not campaign:
         return {"ok": False, "error": "İlgili takip kaydı bulunamadı."}
     if draft.step_day > 0 and (
-        campaign.stage in ("arsivlendi", "bounce") or campaign.sequence_status in ("archived", "bounced", "replied")
+        campaign.stage in ("arsivlendi", "bounce") or campaign.sequence_status in ("archived", "bounced", "replied", "unsubscribed")
     ):
         draft.status = "cancelled"
         draft.error_message = f"Kayıt '{campaign.stage}' durumunda olduğu için gönderilmedi."
@@ -450,7 +465,7 @@ def send_draft_now(db: Session, draft_id: int, *, bypass_limit: bool = False) ->
     if not acc.is_active:
         return {"ok": False, "error": f"{acc.email} hesabı pasif durumda."}
     if not bypass_limit:
-        new_limit = int(get_all_settings(db).get("daily_new_leads_limit", "5") or 5)
+        new_limit = int(get_all_settings(db).get("daily_new_leads_limit", "3") or 3)
         acc_over_total = acc.sent_today >= acc.daily_limit
         acc_over_day1 = (draft.step_day == 1) and (count_day1_sent_today(db, acc.id) >= new_limit)
 
@@ -564,6 +579,104 @@ def send_draft_now(db: Session, draft_id: int, *, bypass_limit: bool = False) ->
         return {"ok": False, "error": str(exc)}
 
 
+_auto_lock = threading.Lock()
+_auto_state: dict[str, Any] = {
+    "last_tick_at": None,
+    "last_sent_at": None,
+    "last_sent_info": "",
+    "last_error": "",
+}
+
+TICK_INTERVAL_SECONDS = 120
+
+
+def get_auto_send_status(db: Session) -> dict[str, Any]:
+    """Today's auto-send progress: sent so far vs. what can still be sent today under current limits."""
+    reset_daily_counters_if_needed(db)
+    settings = get_all_settings(db)
+    now = datetime.now(timezone.utc)
+    enabled = settings.get("auto_send_enabled", "false").lower() == "true"
+    within_hours = is_within_business_hours(settings)
+    new_limit = int(settings.get("daily_new_leads_limit", "3") or 3)
+    min_j = int(settings.get("min_jitter_seconds", "180") or 180)
+
+    accounts = db.query(EmailAccount).filter(EmailAccount.is_active == True).all()  # noqa: E712
+    sent_today = 0
+    followup_sendable = 0
+    day1_capacity = 0
+    per_account = []
+    next_send_candidates: list[datetime] = []
+    for acc in accounts:
+        sent_today += acc.sent_today
+        total_left = max(0, acc.daily_limit - acc.sent_today)
+        day1_left = max(0, new_limit - count_day1_sent_today(db, acc.id))
+        due_followups = db.query(DraftMessage).filter(
+            DraftMessage.status == "draft",
+            DraftMessage.account_id == acc.id,
+            DraftMessage.step_day > 1,
+            DraftMessage.scheduled_for <= now,
+        ).count()
+        f_send = min(total_left, due_followups)
+        d1_cap = min(total_left - f_send, day1_left)
+        followup_sendable += f_send
+        day1_capacity += d1_cap
+        per_account.append({"email": acc.email, "sent_today": acc.sent_today, "day1_left": d1_cap, "followups_due": f_send})
+        if f_send + d1_cap > 0:
+            last = acc.last_send_at
+            if last and last.tzinfo is None:
+                last = last.replace(tzinfo=timezone.utc)
+            next_send_candidates.append(max(now, last + timedelta(seconds=min_j)) if last else now)
+
+    # Day-1 drafts form a shared pool: any account with Day-1 capacity can send them
+    due_day1_total = db.query(DraftMessage).filter(
+        DraftMessage.status == "draft",
+        DraftMessage.step_day == 1,
+        DraftMessage.scheduled_for <= now,
+    ).count()
+    remaining_today = followup_sendable + min(day1_capacity, due_day1_total)
+
+    pending_total = db.query(DraftMessage).filter(DraftMessage.status == "draft").count()
+
+    if not enabled:
+        reason = "Otomatik gönderim KAPALI."
+    elif not within_hours:
+        reason = "Mesai saatleri dışında; gönderim bekliyor."
+    elif remaining_today == 0 and pending_total > 0:
+        reason = "Bugünkü limitler doldu; kalan taslaklar yarın gönderilecek."
+    elif remaining_today == 0:
+        reason = "Kuyrukta gönderilecek taslak yok."
+    else:
+        reason = ""
+
+    next_send_at = None
+    if enabled and within_hours and next_send_candidates:
+        nxt = min(next_send_candidates)
+        with _auto_lock:
+            last_tick = _auto_state["last_tick_at"]
+        if last_tick:
+            tick_dt = datetime.fromisoformat(last_tick)
+            while tick_dt < nxt:
+                tick_dt += timedelta(seconds=TICK_INTERVAL_SECONDS)
+            nxt = tick_dt
+        next_send_at = nxt.isoformat()
+
+    with _auto_lock:
+        st = dict(_auto_state)
+    return {
+        "enabled": enabled,
+        "within_hours": within_hours,
+        "active": enabled and within_hours and remaining_today > 0,
+        "sent_today": sent_today,
+        "remaining_today": remaining_today,
+        "planned_today": sent_today + remaining_today,
+        "pending_total": pending_total,
+        "next_send_at": next_send_at,
+        "reason": reason,
+        "per_account": per_account,
+        **st,
+    }
+
+
 def run_periodic_tick(db: Session) -> dict[str, Any]:
     """
     Background scheduler tick (runs every 2 minutes):
@@ -607,7 +720,7 @@ def run_periodic_tick(db: Session) -> dict[str, Any]:
                 continue
 
             # Prioritize follow-ups (Day 3/7/12) first, then Day 1 new addresses up to daily_new_leads_limit
-            new_limit = int(settings.get("daily_new_leads_limit", "5") or 5)
+            new_limit = int(settings.get("daily_new_leads_limit", "3") or 3)
             day1_sent = count_day1_sent_today(db, acc.id)
 
             next_draft = (
@@ -633,10 +746,36 @@ def run_periodic_tick(db: Session) -> dict[str, Any]:
                     .order_by(DraftMessage.scheduled_for.asc(), DraftMessage.id.asc())
                     .first()
                 )
+            if not next_draft and day1_sent < new_limit:
+                # Borrow an unsent Day-1 draft (no thread yet) from another account's queue
+                next_draft = (
+                    db.query(DraftMessage)
+                    .join(OutreachCampaign, OutreachCampaign.id == DraftMessage.campaign_id)
+                    .filter(
+                        DraftMessage.status == "draft",
+                        DraftMessage.step_day == 1,
+                        DraftMessage.scheduled_for <= now,
+                        or_(OutreachCampaign.gmail_thread_id.is_(None), OutreachCampaign.gmail_thread_id == ""),
+                    )
+                    .order_by(DraftMessage.scheduled_for.asc(), DraftMessage.id.asc())
+                    .first()
+                )
+                if next_draft:
+                    _reassign_day1_draft(db, next_draft, acc)
+                    db.commit()
             if next_draft:
                 r = send_draft_now(db, next_draft.id)
                 if r.get("ok"):
                     auto_sent += 1
+                    with _auto_lock:
+                        _auto_state["last_sent_at"] = datetime.now(timezone.utc).isoformat()
+                        _auto_state["last_sent_info"] = f"{r.get('account')} → {next_draft.to_email}"
+                else:
+                    with _auto_lock:
+                        _auto_state["last_error"] = str(r.get("error", ""))[:300]
+
+    with _auto_lock:
+        _auto_state["last_tick_at"] = now.isoformat()
 
     return {
         "accounts_synced": synced,
