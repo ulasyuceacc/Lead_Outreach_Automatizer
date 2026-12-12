@@ -687,6 +687,26 @@
         <span id="mv-credits-label" class="muted"></span>
       </div>
     </div>
+
+    <div class="card">
+      <h3 style="margin-top:0;">Spam / Gelen Kutusu Testi (Seed Test)</h3>
+      <p class="muted">Kendi test adreslerinize (ör. kişisel Gmail, Outlook veya <code>mail-tester.com</code> adresi) mevcut 1. Gün şablonunuzla test maili gönderip Gelen Kutusu / Tanıtımlar / Spam klasörlerinden hangisine düştüğünü kontrol edin. Günlük gönderim kotasından düşülmez.</p>
+      <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px;">
+        <input id="seed-emails" placeholder="Test adresleri (virgülle ayırın: ornek@gmail.com, ornek@outlook.com)" style="flex:1; min-width:280px;" />
+        <select id="seed-account">
+          <option value="">Tüm Aktif Hesaplardan Gönder</option>
+        </select>
+        <button class="btn green sm" onclick="sendSeedTest()">Test E-postası Gönder</button>
+      </div>
+      <details style="margin-bottom:8px;">
+        <summary class="muted" style="cursor:pointer; font-size:12.5px;">Konu ve metni özelleştir (boş bırakılırsa 1. Gün şablonu kullanılır)</summary>
+        <div style="margin-top:8px; display:flex; flex-direction:column; gap:8px;">
+          <input id="seed-subject" placeholder="Özel konu (opsiyonel)" />
+          <textarea id="seed-body" rows="4" placeholder="Özel metin (opsiyonel)"></textarea>
+        </div>
+      </details>
+      <div id="seed-test-result" class="muted" style="font-size:12.5px;"></div>
+    </div>
   </div>
 
   <!-- TAB 7: RAPORLAR & GENEL İSTATİSTİKLER -->
@@ -1792,7 +1812,13 @@
     const tb = document.getElementById("accounts-tbody");
     const inboxSel = document.getElementById("inbox-account");
     const trkAccSel = document.getElementById("trk-flt-acc");
+    const seedAccSel = document.getElementById("seed-account");
     inboxSel.innerHTML = `<option value="">Tüm Hesaplar</option>` + state.accounts.map(a => `<option value="${a.id}">${esc(a.email)}</option>`).join("");
+    if (seedAccSel) {
+      const prevSeed = seedAccSel.value;
+      seedAccSel.innerHTML = `<option value="">Tüm Aktif Hesaplardan Gönder (${state.accounts.filter(a => a.is_active).length} Hesap)</option>` + state.accounts.filter(a => a.is_active).map(a => `<option value="${a.id}">${esc(a.email)}</option>`).join("");
+      if (prevSeed) seedAccSel.value = prevSeed;
+    }
     if (trkAccSel) {
       const prevAcc = trkAccSel.value;
       trkAccSel.innerHTML = `<option value="">Tüm Hesaplar</option>` + state.accounts.map(a => `<option value="${a.id}">${esc(a.email)}</option>`).join("");
@@ -1871,6 +1897,37 @@
       const r = await api("/api/mv/credits");
       document.getElementById("mv-credits-label").textContent = `Kalan Kredi: ${r.credits ?? JSON.stringify(r)}`;
     } catch (e) { toast(e.message, true); }
+  }
+
+  async function sendSeedTest() {
+    const raw = document.getElementById("seed-emails").value || "";
+    const toEmails = raw.split(/[\s,;]+/).map(s => s.trim()).filter(s => s.includes("@"));
+    if (!toEmails.length) return toast("En az 1 geçerli test e-posta adresi girin.", true);
+    const accVal = document.getElementById("seed-account").value;
+    const subject = document.getElementById("seed-subject").value || "";
+    const body = document.getElementById("seed-body").value || "";
+    const box = document.getElementById("seed-test-result");
+    box.textContent = "Test e-postaları gönderiliyor...";
+    try {
+      const r = await api("/api/accounts/seed-test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          to_emails: toEmails,
+          account_id: accVal ? parseInt(accVal) : null,
+          subject,
+          body,
+        }),
+      });
+      box.innerHTML = `<b>Tamamlandı:</b> ${r.sent} gönderildi, ${r.failed} hata.<br>` +
+        r.results.map(x => x.ok
+          ? `<span style="color:#86efac">✓ ${esc(x.account)} → ${esc(x.to)}</span>`
+          : `<span style="color:#fca5a5">✕ ${esc(x.account)} → ${esc(x.to)}: ${esc(x.error)}</span>`
+        ).join("<br>");
+      toast(`Seed testi tamamlandı: ${r.sent} gönderildi.`);
+    } catch (e) {
+      box.textContent = "Hata: " + e.message;
+    }
   }
 
   // --- REPORTS TAB ---
