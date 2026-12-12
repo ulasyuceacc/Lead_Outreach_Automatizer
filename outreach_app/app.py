@@ -23,7 +23,7 @@ from .crypto import encrypt_secret
 from .database import Base, SessionLocal, engine, get_db
 from .models import AbTest, DraftMessage, EmailAccount, InboxMessage, Lead, OutreachCampaign, SectorTemplate, VerifiedEmailCache
 from .services.ai_service import personalize_draft_with_gemini
-from .services.email_service import build_google_oauth_flow, send_email_via_account, sync_account_inbox
+from .services.email_service import build_google_oauth_flow, log_outbound_message, send_email_via_account, sync_account_inbox
 from .services.import_service import import_leads_from_bytes, import_leads_from_path
 from .services.scheduler_service import (
     cancel_bulk_send_job,
@@ -900,7 +900,7 @@ def api_generate_due(db: Session = Depends(get_db)):
 
 @app.get("/api/inbox")
 def list_inbox(
-    tab: str = Query("replies"),  # replies | all | bounces
+    tab: str = Query("replies"),  # replies | all | sent | everything | bounces
     account_id: int | None = Query(None),
     q: str = Query(""),
     db: Session = Depends(get_db),
@@ -908,6 +908,10 @@ def list_inbox(
     query = db.query(InboxMessage).filter(InboxMessage.is_discarded == False)  # noqa: E712
     if tab == "replies":
         query = query.filter(InboxMessage.is_campaign_reply == True)  # noqa: E712
+    elif tab == "all":
+        query = query.filter(InboxMessage.is_outbound == False)  # noqa: E712
+    elif tab == "sent":
+        query = query.filter(InboxMessage.is_outbound == True)  # noqa: E712
     elif tab == "bounces":
         query = query.filter(or_(InboxMessage.is_bounce == True, InboxMessage.is_auto_reply == True))  # noqa: E712
     if account_id:
@@ -918,6 +922,7 @@ def list_inbox(
             or_(
                 InboxMessage.from_email.ilike(like),
                 InboxMessage.from_name.ilike(like),
+                InboxMessage.to_email.ilike(like),
                 InboxMessage.subject.ilike(like),
                 InboxMessage.snippet.ilike(like),
             )
@@ -967,11 +972,15 @@ def reply_inbox_message(msg_id: int, payload: InboxReplyRequest, db: Session = D
     if not acc:
         raise HTTPException(status_code=400, detail="Gönderici hesap bulunamadı.")
     subj = msg.subject if msg.subject.lower().startswith("re:") else f"Re: {msg.subject}"
+    # Replying to one of our own sent mails continues the thread towards its recipient
+    reply_to = msg.to_email if msg.is_outbound else msg.from_email
+    if not reply_to:
+        raise HTTPException(status_code=400, detail="Yanıtlanacak adres bulunamadı.")
     try:
         sent = send_email_via_account(
             acc,
             db,
-            to_email=msg.from_email,
+            to_email=reply_to,
             subject=subj,
             body_text=payload.body,
             thread_id=msg.thread_id or "",
@@ -983,24 +992,16 @@ def reply_inbox_message(msg_id: int, payload: InboxReplyRequest, db: Session = D
             camp = db.query(OutreachCampaign).filter(OutreachCampaign.id == msg.campaign_id).first()
             if camp:
                 camp.last_message_at = now
-        # Log outbound reply in unified inbox
-        db.add(
-            InboxMessage(
-                account_id=acc.id,
-                external_id=sent.get("gmail_message_id") or f"out-{now.timestamp()}",
-                thread_id=sent.get("gmail_thread_id") or msg.thread_id,
-                message_id_header=sent.get("message_id_header", ""),
-                from_email=acc.email,
-                from_name=acc.display_name or acc.email,
-                to_email=msg.from_email,
-                subject=subj,
-                snippet=payload.body[:220],
-                body_text=payload.body,
-                received_at=now,
-                is_read=True,
-                is_outbound=True,
-                campaign_id=msg.campaign_id,
-            )
+        # Log outbound reply in unified inbox (Giden)
+        log_outbound_message(
+            db,
+            acc,
+            sent,
+            to_email=reply_to,
+            subject=subj,
+            body_text=payload.body,
+            thread_id=msg.thread_id or "",
+            campaign_id=msg.campaign_id,
         )
         db.commit()
         return {"ok": True}
