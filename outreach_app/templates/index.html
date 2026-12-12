@@ -135,7 +135,11 @@
     #tab-inbox .split { flex: 1; min-height: 0; grid-template-columns: minmax(340px, 30%) minmax(0, 1fr); }
     #inbox-list { height: 100%; overflow-y: auto; }
     #inbox-reader { height: 100%; display: flex; flex-direction: column; overflow: hidden; }
-    #inbox-reader .msg-body { flex: 1; min-height: 120px; overflow-y: auto; }
+    #inbox-reader .msg-body { flex: 1; min-height: 120px; overflow-y: auto; padding-right: 4px; }
+    .conv-msg { border: 1px solid var(--border); border-radius: 9px; padding: 9px 12px; margin-bottom: 10px; max-width: 88%; background: var(--bg); }
+    .conv-msg.out { margin-left: auto; background: rgba(59,130,246,.09); border-color: rgba(59,130,246,.38); }
+    .conv-msg.in { margin-right: auto; border-left: 3px solid var(--green); }
+    .conv-head { display: flex; justify-content: space-between; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12.5px; }
     .msg-time { white-space: nowrap; font-size: 11.5px; }
     @media (max-width: 960px) {
       #tab-inbox > .card { height: auto; }
@@ -215,11 +219,12 @@
       <div class="toolbar">
         <input id="trk-q" placeholder="Genel arama (ad, işletme, not...)" style="min-width:210px" oninput="loadTracking()" />
         <div style="position:relative;">
-          <button type="button" class="btn secondary sm" id="trk-stage-btn" onclick="toggleStageMultiMenu(event)">4 Aşama Seçili ▾</button>
+          <button type="button" class="btn secondary sm" id="trk-stage-btn" onclick="toggleStageMultiMenu(event)">5 Aşama Seçili ▾</button>
           <div id="trk-stage-menu" style="display:none; position:absolute; top:110%; left:0; z-index:200; background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:10px 12px; min-width:190px; box-shadow:0 10px 28px rgba(0,0,0,.55);" onclick="event.stopPropagation()">
             <label style="display:flex; align-items:center; gap:8px; padding:3px 0; cursor:pointer;"><input type="checkbox" class="trk-st-chk" value="yazildi" onchange="onStageMultiChange()" /> Yazıldı</label>
             <label style="display:flex; align-items:center; gap:8px; padding:3px 0; cursor:pointer;"><input type="checkbox" class="trk-st-chk" value="mail_gonderildi" onchange="onStageMultiChange()" /> Mail Gönderildi</label>
             <label style="display:flex; align-items:center; gap:8px; padding:3px 0; cursor:pointer;"><input type="checkbox" class="trk-st-chk" value="cevap_geldi" checked onchange="onStageMultiChange()" /> Cevap Geldi</label>
+            <label style="display:flex; align-items:center; gap:8px; padding:3px 0; cursor:pointer;"><input type="checkbox" class="trk-st-chk" value="cevap_verildi" checked onchange="onStageMultiChange()" /> Cevap Verildi</label>
             <label style="display:flex; align-items:center; gap:8px; padding:3px 0; cursor:pointer;"><input type="checkbox" class="trk-st-chk" value="gorusme" checked onchange="onStageMultiChange()" /> Görüşme</label>
             <label style="display:flex; align-items:center; gap:8px; padding:3px 0; cursor:pointer;"><input type="checkbox" class="trk-st-chk" value="deneme" checked onchange="onStageMultiChange()" /> Deneme</label>
             <label style="display:flex; align-items:center; gap:8px; padding:3px 0; cursor:pointer;"><input type="checkbox" class="trk-st-chk" value="odeme" checked onchange="onStageMultiChange()" /> Ödeme</label>
@@ -345,7 +350,7 @@
     <div class="card">
       <div class="toolbar">
         <select id="inbox-tab" onchange="loadInbox()">
-          <option value="replies">Kampanya Yanıtları</option>
+          <option value="replies">Kampanya Konuşmaları (Yanıt Gelenler)</option>
           <option value="all">Tüm Gelen Kutusu (Tüm Hesaplar)</option>
           <option value="sent">Giden Kutusu (Gönderilenler)</option>
           <option value="everything">Tümü (Gelen + Giden)</option>
@@ -821,6 +826,7 @@
           <option value="yazildi">Yazıldı</option>
           <option value="mail_gonderildi">Mail Gönderildi</option>
           <option value="cevap_geldi">Cevap Geldi</option>
+          <option value="cevap_verildi">Cevap Verildi</option>
           <option value="gorusme">Görüşme</option>
           <option value="deneme">Deneme</option>
           <option value="odeme">Ödeme</option>
@@ -859,13 +865,16 @@
     accounts: [],
     templates: [],
     inboxMessages: [],
-    selectedInboxId: null,
+    inboxConvs: [],
+    selectedConvKey: null,
+    openConvArgs: null,
   };
 
   const STAGE_LABELS = {
     yazildi: "Yazıldı",
     mail_gonderildi: "Mail Gönderildi",
     cevap_geldi: "Cevap Geldi",
+    cevap_verildi: "Cevap Verildi",
     gorusme: "Görüşme",
     deneme: "Deneme",
     odeme: "Ödeme",
@@ -1004,9 +1013,9 @@
     document.getElementById("trk-flt-step").value = "all";
     document.getElementById("trk-flt-due").value = "all";
     document.getElementById("trk-flt-acc").value = "";
-    const defaultStages = new Set(["cevap_geldi", "gorusme", "deneme", "odeme"]);
+    const defaultStages = new Set(["cevap_geldi", "cevap_verildi", "gorusme", "deneme", "odeme"]);
     document.querySelectorAll(".trk-st-chk").forEach(c => c.checked = defaultStages.has(c.value));
-    document.getElementById("trk-stage-btn").textContent = "4 Aşama Seçili ▾";
+    document.getElementById("trk-stage-btn").textContent = "5 Aşama Seçili ▾";
     loadTracking();
   }
 
@@ -1348,20 +1357,58 @@
     loadDashboard(); loadDrafts(); loadTracking();
   }
 
-  // --- UNIFIED INBOX ---
+  // --- UNIFIED INBOX (conversation view) ---
+  // "replies" tab = one row per campaign conversation; other tabs = single mails.
+  // Clicking either opens the full back-and-forth (our sends, their replies, our replies...).
+  function inboxFilters() {
+    return {
+      tab: document.getElementById("inbox-tab").value,
+      acc: document.getElementById("inbox-account").value,
+      q: encodeURIComponent(document.getElementById("inbox-q").value || ""),
+    };
+  }
+
   async function loadInbox() {
-    const tab = document.getElementById("inbox-tab").value;
-    const acc = document.getElementById("inbox-account").value;
-    const q = encodeURIComponent(document.getElementById("inbox-q").value || "");
-    const rows = await api(`/api/inbox?tab=${tab}&q=${q}${acc ? "&account_id=" + acc : ""}`);
-    state.inboxMessages = rows;
+    const f = inboxFilters();
     const box = document.getElementById("inbox-list");
+    if (f.tab === "replies") {
+      const convs = await api(`/api/inbox/conversations?q=${f.q}${f.acc ? "&account_id=" + f.acc : ""}`);
+      state.inboxConvs = convs;
+      if (!convs.length) {
+        box.innerHTML = `<div style="padding:14px" class="muted">Henüz yanıt gelen kampanya konuşması yok.</div>`;
+        return;
+      }
+      box.innerHTML = convs.map(c => {
+        const key = "c:" + c.campaign_id;
+        const waiting = c.stage === "cevap_geldi";
+        return `
+        <div class="list-item ${c.unread_count ? "unread" : ""} ${state.selectedConvKey === key ? "selected" : ""}" data-conv-key="${key}" onclick="openConversation({campaignId:${c.campaign_id}})">
+          <div style="display:flex; justify-content:space-between; gap:6px;">
+            <b style="min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(c.contact_name || c.contact_email)}${c.company_name ? ` <span class="muted" style="font-weight:400;">· ${esc(c.company_name)}</span>` : ""}</b>
+            <span class="muted msg-time" title="${esc(fmtDateTimeFull(c.last_at))}">${fmtMsgTime(c.last_at)}</span>
+          </div>
+          <div style="font-size:12px; margin:2px 0;">${esc(c.last_subject)}</div>
+          <div class="muted">${c.last_is_outbound ? "<b>Siz:</b> " : ""}${esc(c.last_snippet.slice(0, 90))}</div>
+          <div style="margin-top:4px; display:flex; gap:5px; flex-wrap:wrap;">
+            ${waiting ? `<span class="badge amber">Cevap Bekliyor</span>` : c.stage === "cevap_verildi" ? `<span class="badge green">✓ Cevap Verildi</span>` : `<span class="badge blue">${esc(STAGE_LABELS[c.stage] || c.stage)}</span>`}
+            <span class="badge">${c.message_count} mesaj</span>
+            ${c.unread_count ? `<span class="badge red">${c.unread_count} yeni</span>` : ""}
+            <span class="badge">${esc(c.account_email)}</span>
+          </div>
+        </div>`;
+      }).join("");
+      return;
+    }
+    const rows = await api(`/api/inbox?tab=${f.tab}&q=${f.q}${f.acc ? "&account_id=" + f.acc : ""}`);
+    state.inboxMessages = rows;
     if (!rows.length) {
       box.innerHTML = `<div style="padding:14px" class="muted">Mesaj bulunamadı. Hesap bağlayıp "Senkronize Et" butonuna basın.</div>`;
       return;
     }
-    box.innerHTML = rows.map(m => `
-      <div class="list-item ${m.is_read ? "" : "unread"} ${m.id === state.selectedInboxId ? "selected" : ""}" data-msg-id="${m.id}" onclick="openInboxMsg(${m.id})">
+    box.innerHTML = rows.map(m => {
+      const key = "m:" + m.id;
+      return `
+      <div class="list-item ${m.is_read ? "" : "unread"} ${state.selectedConvKey === key ? "selected" : ""}" data-conv-key="${key}" onclick="openConversation({msgId:${m.id}})">
         <div style="display:flex; justify-content:space-between; gap:6px;">
           <b style="min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${m.is_outbound ? "Kime: " + esc(m.to_email) : esc(m.from_name || m.from_email)}</b>
           <span class="muted msg-time" title="${esc(fmtDateTimeFull(m.received_at))}">${fmtMsgTime(m.received_at)}</span>
@@ -1375,52 +1422,93 @@
           ${m.is_bounce ? `<span class="badge red">Bounce</span>` : ""}
           ${m.is_auto_reply ? `<span class="badge amber">Otomatik Yanıt</span>` : ""}
         </div>
-      </div>
-    `).join("");
+      </div>`;
+    }).join("");
   }
 
-  async function openInboxMsg(id) {
-    state.selectedInboxId = id;
-    const m = state.inboxMessages.find(x => x.id === id);
-    if (!m) return;
-    m.is_read = true;
+  async function openConversation({ campaignId = null, msgId = null }) {
+    const key = campaignId ? "c:" + campaignId : "m:" + msgId;
+    state.selectedConvKey = key;
+    state.openConvArgs = { campaignId, msgId };
     document.querySelectorAll("#inbox-list .list-item").forEach(el => {
-      const mid = parseInt(el.getAttribute("data-msg-id") || "0");
-      el.classList.toggle("selected", mid === id);
-      if (mid === id) el.classList.remove("unread");
+      const on = el.getAttribute("data-conv-key") === key;
+      el.classList.toggle("selected", on);
+      if (on) el.classList.remove("unread");
     });
-    api(`/api/inbox/${id}/mark-read`, { method: "POST" }).catch(() => {});
+    const data = await api(`/api/inbox/conversation?${campaignId ? "campaign_id=" + campaignId : "msg_id=" + msgId}`);
+    const msgs = data.messages || [];
+    const unreadIds = msgs.filter(m => !m.is_read).map(m => m.id);
+    if (unreadIds.length) {
+      api("/api/inbox/conversation/mark-read", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids: unreadIds }),
+      }).then(() => { loadDashboard(); loadInbox(); }).catch(() => {});
+    }
+    // Reply goes to the contact's latest real mail; if they never wrote, continue our own thread
+    const inbound = msgs.filter(m => !m.is_outbound && !m.is_bounce && !m.is_auto_reply);
+    const target = inbound.length ? inbound[inbound.length - 1] : msgs[msgs.length - 1];
+    const c = data.campaign;
+    const stageBadge = !c ? "" : c.stage === "cevap_geldi"
+      ? `<span class="badge amber">Cevap Bekliyor</span>`
+      : c.stage === "cevap_verildi" ? `<span class="badge green">✓ Cevap Verildi</span>`
+      : `<span class="badge blue">${esc(STAGE_LABELS[c.stage] || c.stage)}</span>`;
+    const title = c
+      ? `${esc(c.contact_name || c.contact_email)}${c.company_name ? ` <span class="muted" style="font-weight:400;">· ${esc(c.company_name)}</span>` : ""}`
+      : esc((msgs[0] && msgs[0].subject) || "Konuşma");
+    const replyTo = target ? (target.is_outbound ? target.to_email : target.from_email) : "";
     document.getElementById("inbox-reader").innerHTML = `
-      <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:10px; margin-bottom:10px; border-bottom:1px solid var(--border); padding-bottom:10px;">
+      <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:10px; margin-bottom:10px; border-bottom:1px solid var(--border); padding-bottom:10px; flex-shrink:0;">
         <div style="min-width:0;">
-          <h3 style="margin:0 0 4px 0; overflow-wrap:anywhere;">${esc(m.subject)}</h3>
-          <div class="muted" style="overflow-wrap:anywhere;">
-            <b>Kimden:</b> ${esc(m.from_name)} &lt;${esc(m.from_email)}&gt; | <b>Kime:</b> ${esc(m.to_email || "—")} | <b>Hesap:</b> ${esc(m.account_email)}
-            ${m.is_outbound ? ` <span class="badge blue">↗ Giden</span>` : ""}
+          <h3 style="margin:0 0 4px 0; overflow-wrap:anywhere;">${title}</h3>
+          <div class="muted" style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+            ${c ? `${esc(c.contact_email)} ·` : ""} ${msgs.length} mesaj ${stageBadge}
           </div>
-          <div class="muted" style="margin-top:2px;"><b>${m.is_outbound ? "Gönderilme" : "Alınma"}:</b> ${fmtDateTimeFull(m.received_at)}</div>
         </div>
-        <button class="btn red sm" style="flex-shrink:0;" onclick="discardInboxMsg(${m.id})">✕ Sil / Gizle</button>
       </div>
-      <pre class="msg-body" style="white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; font-family:inherit; background:var(--bg); padding:12px; border-radius:8px; margin:0;">${esc(m.body_text || m.snippet)}</pre>
+      <div class="msg-body" id="conv-timeline">
+        ${msgs.map(m => `
+          <div class="conv-msg ${m.is_outbound ? "out" : "in"}">
+            <div class="conv-head">
+              <span>${m.is_outbound
+                ? `<span class="badge blue">↗ Giden</span> <b>${esc(m.from_name || m.from_email)}</b> → ${esc(m.to_email)}`
+                : `<span class="badge green">↙ Gelen</span> <b>${esc(m.from_name || m.from_email)}</b> &lt;${esc(m.from_email)}&gt;`}
+                ${m.is_bounce ? `<span class="badge red">Bounce</span>` : ""}${m.is_auto_reply ? ` <span class="badge amber">Otomatik Yanıt</span>` : ""}
+              </span>
+              <span style="display:flex; gap:6px; align-items:center;">
+                <span class="muted msg-time">${fmtDateTimeFull(m.received_at)}</span>
+                <button class="btn secondary sm" style="padding:1px 6px;" title="Bu mesajı gizle" onclick="discardInboxMsg(${m.id})">✕</button>
+              </span>
+            </div>
+            <div class="muted" style="font-size:11.5px; margin:2px 0 6px;">${esc(m.subject)} · ${esc(m.account_email)}</div>
+            <pre style="white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; font-family:inherit; margin:0;">${esc(m.body_text || m.snippet)}</pre>
+          </div>`).join("")}
+      </div>
+      ${target ? `
       <div style="margin-top:12px; flex-shrink:0;">
-        <label class="muted">${m.is_outbound ? `Takip Mesajı Gönder (${esc(m.to_email)} adresine, ${esc(m.account_email)} üzerinden aynı thread'e gider):` : `Doğrudan Yanıtla (${esc(m.account_email)} üzerinden aynı thread'e gider):`}</label>
+        <label class="muted">Yanıtla → ${esc(replyTo)} (${esc(target.account_email)} üzerinden aynı thread'e gider):</label>
         <textarea id="reply-body" rows="4" style="width:100%; margin:6px 0;" placeholder="Yanıtınızı yazın..."></textarea>
         <div style="display:flex; gap:8px;">
-          <button class="btn green sm" onclick="sendInboxReply(${m.id})">Yanıtı Gönder</button>
+          <button class="btn green sm" onclick="sendInboxReply(${target.id})">Yanıtı Gönder</button>
           <button class="btn secondary sm" onclick="document.getElementById('reply-body').value=''">Yanıtı Temizle (Discard)</button>
         </div>
-      </div>
+      </div>` : ""}
     `;
-    loadDashboard();
+    const tl = document.getElementById("conv-timeline");
+    if (tl) tl.scrollTop = tl.scrollHeight;
   }
 
   async function discardInboxMsg(id) {
+    if (!confirm("Bu mesaj gelen kutusundan gizlensin mi?")) return;
     await api(`/api/inbox/${id}`, { method: "DELETE" });
-    state.selectedInboxId = null;
-    document.getElementById("inbox-reader").innerHTML = `<div class="muted">Mesaj gizlendi. Okumak için soldan başka bir mesaj seçin.</div>`;
     toast("Mesaj gelen kutusundan kaldırıldı.");
-    loadDashboard(); loadInbox();
+    const args = state.openConvArgs;
+    loadDashboard(); await loadInbox();
+    if (args && args.campaignId) { openConversation(args).catch(() => resetInboxReader()); }
+    else resetInboxReader();
+  }
+
+  function resetInboxReader() {
+    state.selectedConvKey = null; state.openConvArgs = null;
+    document.getElementById("inbox-reader").innerHTML = `<div class="muted">Okumak ve doğrudan yanıtlamak için soldan bir mesaj seçin.</div>`;
   }
 
   async function sendInboxReply(id) {
@@ -1431,8 +1519,10 @@
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ body }),
       });
       toast("Yanıt gönderildi!");
-      document.getElementById("reply-body").value = "";
-      loadInbox();
+      const args = state.openConvArgs;
+      await loadInbox();
+      if (args) await openConversation(args);
+      loadDashboard(); loadTracking();
     } catch (e) { toast(e.message, true); }
   }
 
