@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 
 from ..config import APP_BASE_URL, BRAND_DOMAIN, GMAIL_SCOPES, NOTIFY_EMAIL
 from ..crypto import decrypt_secret, encrypt_secret
-from ..models import DraftMessage, EmailAccount, InboxMessage, Lead, OutreachCampaign, VerifiedEmailCache
+from ..models import AppSetting, DraftMessage, EmailAccount, InboxMessage, Lead, OutreachCampaign, VerifiedEmailCache
 from .settings_service import get_all_settings
 
 logger = logging.getLogger(__name__)
@@ -287,6 +287,8 @@ def _process_incoming_message(
     headers: dict[str, str],
 ) -> bool:
     """Stores message in InboxMessage and triggers reply/bounce state update on matching campaign."""
+    # SQLite drops tzinfo: always store UTC so stored wall-times are comparable and render correctly
+    received_at = (_aware(received_at) or datetime.now(timezone.utc)).astimezone(timezone.utc)
     if any(k.lower() == NOTIFIER_HEADER.lower() for k in headers):
         return False  # our own reply-notifier mail (seen in Sent folder or a connected inbox)
     exists = (
@@ -336,6 +338,9 @@ def _process_incoming_message(
                 if mc:
                     matched_campaign = mc
                     break
+    else:
+        # Our own mail (Sent folder / Gmail SENT): attach to the conversation it belongs to
+        matched_campaign = _match_campaign_for_outbound(db, account, thread_id, to_email)
 
     is_unsubscribe = bool(matched_campaign and not is_outbound and not is_bounce and is_unsubscribe_request(subject))
     is_campaign_reply = bool(
@@ -419,19 +424,160 @@ def _process_incoming_message(
         elif is_campaign_reply:
             # Real reply detected! Stop Day 3/7/12 follow-ups & move to 'cevap_geldi' (unless already past it)
             matched_campaign.sequence_status = "replied"
-            matched_campaign.last_message_at = received_at
-            if matched_campaign.stage in ("yazildi", "mail_gonderildi", "arsivlendi"):
+            if not matched_campaign.last_message_at or _aware(matched_campaign.last_message_at) < _aware(received_at):
+                matched_campaign.last_message_at = received_at
+            if matched_campaign.stage in ("yazildi", "mail_gonderildi", "arsivlendi", "cevap_verildi"):
                 matched_campaign.stage = "cevap_geldi"
             matched_campaign.next_step_at = received_at  # Pin to top (overdue/needs immediate human reply!)
             db.query(DraftMessage).filter(
                 DraftMessage.campaign_id == matched_campaign.id, DraftMessage.status == "draft"
             ).update({"status": "cancelled", "error_message": "Cevap geldiği için otomatik takip durduruldu"})
 
+    if matched_campaign:
+        db.flush()
+        refresh_conversation_stage(db, matched_campaign)
     db.commit()
 
     if is_campaign_reply and matched_campaign:
         _notify_campaign_reply(db, account, msg_row, matched_campaign)
     return True
+
+
+def _aware(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _match_campaign_for_outbound(
+    db: Session, account: EmailAccount, thread_id: str, to_email: str
+) -> OutreachCampaign | None:
+    """Finds the campaign an outbound mail belongs to: same thread first, then recipient address
+    (preferring campaigns that use this sender account)."""
+    if thread_id:
+        c = db.query(OutreachCampaign).filter(OutreachCampaign.gmail_thread_id == thread_id).first()
+        if c:
+            return c
+    to = (to_email or "").lower().strip()
+    if not to or to == account.email.lower().strip():
+        return None
+    rows = (
+        db.query(OutreachCampaign)
+        .filter(OutreachCampaign.contact_email == to)
+        .order_by(OutreachCampaign.id.desc())
+        .all()
+    )
+    for c in rows:
+        if c.account_id == account.id:
+            return c
+    return rows[0] if rows else None
+
+
+def refresh_conversation_stage(db: Session, campaign: OutreachCampaign) -> None:
+    """Keeps the reply-phase stage in sync with the conversation:
+    last message from the contact -> 'cevap_geldi' (needs our answer, pinned as overdue);
+    our answer is newer than their last reply -> 'cevap_verildi' (ball is in their court).
+    Later stages (gorusme/deneme/odeme) are manual and never touched."""
+    if campaign.sequence_status != "replied" or campaign.stage not in ("cevap_geldi", "cevap_verildi"):
+        return
+    base = db.query(InboxMessage).filter(InboxMessage.campaign_id == campaign.id)
+    last_in = (
+        base.filter(InboxMessage.is_campaign_reply == True)  # noqa: E712
+        .order_by(InboxMessage.received_at.desc())
+        .first()
+    )
+    if not last_in:
+        return
+    last_out = (
+        base.filter(InboxMessage.is_outbound == True)  # noqa: E712
+        .order_by(InboxMessage.received_at.desc())
+        .first()
+    )
+    in_at = _aware(last_in.received_at)
+    out_at = _aware(last_out.received_at) if last_out else None
+    if out_at and in_at and out_at > in_at:
+        if campaign.stage != "cevap_verildi":
+            campaign.stage = "cevap_verildi"
+            campaign.next_step_at = None  # answered: no longer overdue / red
+        if not campaign.last_message_at or _aware(campaign.last_message_at) < out_at:
+            campaign.last_message_at = out_at
+    elif campaign.stage != "cevap_geldi":
+        campaign.stage = "cevap_geldi"
+        campaign.next_step_at = in_at  # their newer reply needs an answer again
+
+
+def backfill_conversations(db: Session) -> dict[str, int]:
+    """Idempotent repair run at startup so every conversation is complete in the unified inbox:
+    1) sequence mails sent before inbox logging existed are copied in from DraftMessage,
+    2) outbound inbox rows without a campaign are attached to one,
+    3) reply-phase stages are recomputed (cevap_geldi / cevap_verildi)."""
+    added = linked = 0
+    accounts = {a.id: a for a in db.query(EmailAccount).all()}
+    for d in db.query(DraftMessage).filter(DraftMessage.status == "sent").all():
+        acc = accounts.get(d.account_id)
+        if not acc:
+            continue
+        key = (d.gmail_message_id or "").strip()
+        existing = None
+        if key:
+            existing = (
+                db.query(InboxMessage)
+                .filter(
+                    InboxMessage.account_id == acc.id,
+                    (InboxMessage.external_id == key) | (InboxMessage.message_id_header == key),
+                )
+                .first()
+            )
+        else:
+            existing = (
+                db.query(InboxMessage)
+                .filter(InboxMessage.account_id == acc.id, InboxMessage.external_id == f"draft-{d.id}")
+                .first()
+            )
+        if existing:
+            if existing.campaign_id is None:
+                existing.campaign_id = d.campaign_id
+                linked += 1
+            continue
+        db.add(
+            InboxMessage(
+                account_id=acc.id,
+                external_id=key or f"draft-{d.id}",
+                thread_id=d.gmail_thread_id or "",
+                message_id_header=key if key.startswith("<") else "",
+                from_email=acc.email.lower().strip(),
+                from_name=acc.display_name or acc.email,
+                to_email=(d.to_email or "").lower().strip(),
+                subject=d.subject or "",
+                snippet=(d.body or "")[:220],
+                body_text=(d.body or "")[:15000],
+                received_at=d.sent_at or d.updated_at or d.created_at,
+                is_read=True,
+                is_outbound=True,
+                campaign_id=d.campaign_id,
+            )
+        )
+        added += 1
+    db.flush()
+
+    for m in (
+        db.query(InboxMessage)
+        .filter(InboxMessage.is_outbound == True, InboxMessage.campaign_id.is_(None))  # noqa: E712
+        .all()
+    ):
+        acc = accounts.get(m.account_id)
+        if not acc:
+            continue
+        c = _match_campaign_for_outbound(db, acc, m.thread_id or "", m.to_email or "")
+        if c:
+            m.campaign_id = c.id
+            linked += 1
+    db.flush()
+
+    for c in db.query(OutreachCampaign).filter(OutreachCampaign.sequence_status == "replied").all():
+        refresh_conversation_stage(db, c)
+    db.commit()
+    return {"added": added, "linked": linked}
 
 
 def _notify_campaign_reply(
@@ -507,6 +653,11 @@ def log_outbound_message(
             campaign_id=campaign_id,
         )
     )
+    if campaign_id:
+        db.flush()
+        campaign = db.query(OutreachCampaign).filter(OutreachCampaign.id == campaign_id).first()
+        if campaign:
+            refresh_conversation_stage(db, campaign)
 
 
 def _find_imap_sent_folder(imap: imaplib.IMAP4_SSL) -> str:
@@ -587,6 +738,50 @@ def _sync_imap_sent_folder(
     return new_count
 
 
+def _repair_imap_inbox_dates(imap: imaplib.IMAP4_SSL, account: EmailAccount, db: Session) -> None:
+    """One-time fix per account: older rows kept the sender's local wall-time (e.g. 13:12 for
+    '13:12 +0300') because SQLite drops tzinfo. Re-read only their Date headers and store UTC."""
+    flag_key = f"imap_dates_utc_fixed_{account.id}"
+    flag = db.query(AppSetting).filter(AppSetting.key == flag_key).first()
+    if flag and flag.value == "1":
+        return
+    rows = {
+        m.external_id: m
+        for m in db.query(InboxMessage).filter(InboxMessage.account_id == account.id).all()
+        if (m.external_id or "").isdigit()
+    }
+    uids = list(rows)
+    try:
+        for i in range(0, len(uids), 200):
+            chunk = uids[i : i + 200]
+            typ, data = imap.uid("fetch", ",".join(chunk), "(UID BODY.PEEK[HEADER.FIELDS (DATE)])")
+            if typ != "OK" or not data:
+                continue
+            for part in data:
+                if not isinstance(part, tuple):
+                    continue
+                m_uid = re.search(rb"UID (\d+)", part[0] or b"")
+                row = rows.get(m_uid.group(1).decode()) if m_uid else None
+                if not row:
+                    continue
+                hdr = py_email.message_from_bytes(part[1] or b"")
+                try:
+                    dt = parsedate_to_datetime(hdr.get("Date", ""))
+                except Exception:  # noqa: BLE001
+                    continue
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                row.received_at = dt.astimezone(timezone.utc)
+        if flag:
+            flag.value = "1"
+        else:
+            db.add(AppSetting(key=flag_key, value="1"))
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        logger.warning("[date-repair] %s: %s", account.email, exc)
+
+
 def sync_account_inbox(account: EmailAccount, db: Session, max_messages: int = 35) -> dict[str, Any]:
     """Syncs recent inbox messages for one account (Gmail OAuth2 or IMAP fallback)."""
     new_count = 0
@@ -659,6 +854,7 @@ def sync_account_inbox(account: EmailAccount, db: Session, max_messages: int = 3
                         ) from exc
                     raise
                 imap.select("INBOX")
+                _repair_imap_inbox_dates(imap, account, db)
                 typ, data = imap.uid("search", None, "ALL")
                 if typ == "OK" and data and data[0]:
                     uids = data[0].split()[-max_messages:]
