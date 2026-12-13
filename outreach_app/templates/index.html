@@ -130,6 +130,18 @@
     .split > * { min-width: 0; }
     @media (max-width: 960px) { .split { grid-template-columns: 1fr; } }
     /* Unified inbox fills the viewport; list and reader scroll independently */
+    /* Tracking panel fills the viewport; table scrolls inside with header + filter row pinned */
+    #tab-tracking > .card { display: flex; flex-direction: column; height: calc(100vh - 54px - 28px); min-height: 420px; margin-bottom: 0; }
+    #tab-tracking .toolbar { flex-shrink: 0; }
+    #trk-table-wrap { flex: 1; min-height: 0; overflow: auto; }
+    #trk-table-wrap thead { position: sticky; top: 0; z-index: 5; }
+    /* separate borders: collapsed borders don't travel with a sticky header, letting rows show through */
+    #trk-table-wrap table { border-collapse: separate; border-spacing: 0; }
+    #trk-table-wrap thead { background: var(--panel); box-shadow: 0 1px 0 var(--border); }
+    @media (max-width: 960px) {
+      #tab-tracking > .card { height: auto; }
+      #trk-table-wrap { max-height: 70vh; }
+    }
     #tab-inbox > .card { display: flex; flex-direction: column; height: calc(100vh - 54px - 28px); min-height: 520px; margin-bottom: 0; }
     #tab-inbox .toolbar { flex-shrink: 0; }
     #tab-inbox .split { flex: 1; min-height: 0; grid-template-columns: minmax(340px, 30%) minmax(0, 1fr); }
@@ -237,7 +249,7 @@
         <button class="btn secondary sm" onclick="resetTrackingFilters()">Temizle</button>
         <span id="trk-count-label" class="muted" style="margin-left:auto;"></span>
       </div>
-      <div class="table-wrap" style="max-height:600px; overflow-y:auto;">
+      <div class="table-wrap" id="trk-table-wrap">
         <table class="compact-table">
           <colgroup>
             <col style="width:18%" />
