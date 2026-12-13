@@ -129,19 +129,20 @@
     .split { display: grid; grid-template-columns: 330px minmax(0, 1fr); gap: 14px; min-height: 520px; }
     .split > * { min-width: 0; }
     @media (max-width: 960px) { .split { grid-template-columns: 1fr; } }
-    /* Tracking panel fills the viewport; table scrolls inside with header + filter row pinned */
-    #tab-tracking > .card { display: flex; flex-direction: column; height: calc(100vh - var(--topbar-h, 54px) - 28px); min-height: 420px; margin-bottom: 0; }
-    #tab-tracking .toolbar { flex-shrink: 0; }
-    #trk-table-wrap { flex: 1; min-height: 0; overflow: auto; }
+    /* Full-screen table tabs (Takip Paneli, Karar Vericiler): card fills the viewport,
+       only the table scrolls, title + filter rows stay pinned */
+    #tab-tracking > .card, #tab-leads > .card { display: flex; flex-direction: column; height: calc(100vh - var(--topbar-h, 54px) - 28px); min-height: 420px; margin-bottom: 0; }
+    #tab-tracking > .card > *, #tab-leads > .card > * { flex-shrink: 0; }
+    .sticky-table-wrap { flex: 1 1 auto !important; min-height: 0; overflow: auto; }
     /* separate borders: collapsed borders don't travel with sticky cells, letting rows show through */
-    #trk-table-wrap table { border-collapse: separate; border-spacing: 0; }
-    /* sticky on th (widest browser support); filter row sits right under the title row */
-    #trk-table-wrap thead th { position: sticky; top: 0; z-index: 5; }
-    #trk-table-wrap thead tr.flt-row th { top: var(--trk-head-h, 37px); }
-    #trk-table-wrap thead tr:last-child th { box-shadow: 0 1px 0 var(--border); }
+    .sticky-table-wrap table { border-collapse: separate; border-spacing: 0; }
+    /* sticky on th (widest browser support); filter row sits right under the measured title row */
+    .sticky-table-wrap thead th { position: sticky; top: 0; z-index: 5; }
+    .sticky-table-wrap thead tr.flt-row th { top: var(--head-h, 37px); }
+    .sticky-table-wrap thead tr:last-child th { box-shadow: 0 1px 0 var(--border); }
     @media (max-width: 960px) {
-      #tab-tracking > .card { height: auto; }
-      #trk-table-wrap { max-height: 70vh; }
+      #tab-tracking > .card, #tab-leads > .card { height: auto; }
+      .sticky-table-wrap { max-height: 70vh; }
     }
     /* Unified inbox fills the viewport; list and reader scroll independently */
     #tab-inbox > .card { display: flex; flex-direction: column; height: calc(100vh - var(--topbar-h, 54px) - 28px); min-height: 520px; margin-bottom: 0; }
@@ -251,7 +252,7 @@
         <button class="btn secondary sm" onclick="resetTrackingFilters()">Temizle</button>
         <span id="trk-count-label" class="muted" style="margin-left:auto;"></span>
       </div>
-      <div class="table-wrap" id="trk-table-wrap">
+      <div class="table-wrap sticky-table-wrap" id="trk-table-wrap">
         <table class="compact-table">
           <colgroup>
             <col style="width:18%" />
@@ -431,7 +432,7 @@
           <div id="mv-progress-fill" style="height:100%; width:0%; background:var(--green); transition:width .25s;"></div>
         </div>
       </div>
-      <div class="table-wrap" style="max-height:560px; overflow-y:auto;">
+      <div class="table-wrap sticky-table-wrap" id="lead-table-wrap">
         <table class="compact-table">
           <colgroup>
             <col style="width:28px" />
@@ -2266,16 +2267,18 @@
   function watchLayoutHeights() {
     const root = document.documentElement;
     const topbar = document.querySelector(".topbar");
-    const trkHead = document.querySelector("#trk-table-wrap thead tr:first-child");
+    const heads = Array.from(document.querySelectorAll(".sticky-table-wrap thead tr:first-child"));
     const sync = () => {
       if (topbar) root.style.setProperty("--topbar-h", topbar.offsetHeight + "px");
-      if (trkHead && trkHead.offsetHeight) root.style.setProperty("--trk-head-h", trkHead.offsetHeight + "px");
+      heads.forEach(tr => {
+        if (tr.offsetHeight) tr.closest(".sticky-table-wrap").style.setProperty("--head-h", tr.offsetHeight + "px");
+      });
     };
     sync();
     if (window.ResizeObserver) {
       const ro = new ResizeObserver(sync);
       if (topbar) ro.observe(topbar);
-      if (trkHead) ro.observe(trkHead);
+      heads.forEach(tr => ro.observe(tr));
     } else {
       window.addEventListener("resize", sync);
     }
