@@ -753,7 +753,7 @@ def _tr_range(date_str: str, days: int) -> tuple[datetime, datetime, date]:
         last = date.fromisoformat((date_str or "").strip())
     except ValueError:
         last = datetime.now(TR_TZ).date()
-    days = max(1, min(int(days or 1), 90))
+    days = max(1, min(int(days or 1), 366))
     first = last - timedelta(days=days - 1)
     start = datetime(first.year, first.month, first.day, tzinfo=TR_TZ).astimezone(timezone.utc).replace(tzinfo=None)
     end = datetime(last.year, last.month, last.day, tzinfo=TR_TZ).astimezone(timezone.utc).replace(tzinfo=None) + timedelta(days=1)
@@ -817,7 +817,7 @@ def list_drafts(
 @app.get("/api/drafts/digest")
 def drafts_digest(date_str: str = Query("", alias="date"), days: int = Query(1), db: Session = Depends(get_db)):
     """Day summary for the draft queue: what went out (by sequence step) and, for today, what is still planned and why."""
-    days = max(1, min(int(days or 1), 90))
+    days = max(1, min(int(days or 1), 366))
     start, end, last = _tr_range(date_str, days)
     sent = (
         db.query(DraftMessage)

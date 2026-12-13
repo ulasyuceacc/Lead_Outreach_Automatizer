@@ -376,10 +376,16 @@
       </div>
       <div class="day-bar">
         <span class="muted">Gün:</span>
-        <input type="date" id="draft-date" onchange="setDraftDay(this.value, 1)" />
+        <input type="date" id="draft-date" onchange="setDraftDay(this.value, 1)" title="Tek gün seç" />
         <button class="btn secondary sm" data-day="today" onclick="setDraftDay(trDateStr(0), 1)">Bugün</button>
         <button class="btn secondary sm" data-day="yesterday" onclick="setDraftDay(trDateStr(-1), 1)">Dün</button>
         <button class="btn secondary sm" data-day="week" onclick="setDraftDay(trDateStr(0), 7)">Son 7 Gün</button>
+        <button class="btn secondary sm" data-day="month" onclick="setDraftDay(trDateStr(0), 30)">Son 30 Gün</button>
+        <span class="muted" style="margin-left:8px;">Aralık:</span>
+        <input type="date" id="draft-from" title="Başlangıç tarihi" />
+        <span class="muted">–</span>
+        <input type="date" id="draft-to" title="Bitiş tarihi" />
+        <button class="btn sm" onclick="applyDraftRange()">Aralığı Uygula</button>
         <span class="muted" id="draft-day-hint"></span>
       </div>
       <div id="draft-digest" class="digest"><span class="muted">Özet yükleniyor...</span></div>
@@ -722,6 +728,13 @@
             <label class="muted" style="display:flex; align-items:center; gap:5px;">
               <input type="checkbox" id="set-bh-enabled" checked /> Mesai saati koruması aktif
             </label>
+          </div>
+          <label class="muted">Gönderim Günleri</label>
+          <div style="display:flex; gap:14px; margin:6px 0 12px; flex-wrap:wrap; align-items:center;">
+            <label style="display:flex; align-items:center; gap:5px;"><input type="checkbox" id="set-bd-weekdays" checked /> Hafta içi (Pzt–Cuma)</label>
+            <label style="display:flex; align-items:center; gap:5px;"><input type="checkbox" id="set-bd-sat" /> Cumartesi</label>
+            <label style="display:flex; align-items:center; gap:5px;"><input type="checkbox" id="set-bd-sun" /> Pazar</label>
+            <span class="muted" style="font-size:12px;">Mesai saati koruması açıkken sadece seçili günlerde gönderilir.</span>
           </div>
           <label class="muted">E-postalar Arası Rastgele Aralık (Saniye — Min / Max)</label>
           <div style="display:flex; gap:8px; margin:6px 0 12px;">
@@ -1208,6 +1221,27 @@
     loadDrafts();
   }
 
+  // Inclusive TR-day range -> (end date, day count) used by the API
+  function ymdAddDays(ymd, n) {
+    const d = new Date(ymd + "T12:00:00Z");
+    d.setUTCDate(d.getUTCDate() + n);
+    return d.toISOString().slice(0, 10);
+  }
+  function daysBetween(fromYmd, toYmd) {
+    return Math.round((new Date(toYmd + "T12:00:00Z") - new Date(fromYmd + "T12:00:00Z")) / 86400000) + 1;
+  }
+  function applyDraftRange() {
+    let from = document.getElementById("draft-from").value;
+    let to = document.getElementById("draft-to").value;
+    if (!from && !to) return toast("Başlangıç ve bitiş tarihi seçin.", true);
+    if (!from) from = to;
+    if (!to) to = from;
+    if (from > to) [from, to] = [to, from];
+    const days = daysBetween(from, to);
+    if (days > 366) return toast("En fazla 366 günlük aralık seçilebilir.", true);
+    setDraftDay(to, days);
+  }
+
   function setDraftStep(step) {
     state.draftStep = state.draftStep === step ? "" : step;
     document.getElementById("draft-status").value = state.draftStep === "failed" ? "failed" : "sent";
@@ -1224,7 +1258,7 @@
       return;
     }
     const title = g.days > 1
-      ? `Son ${g.days} gün (${fmtTrDayLong(g.date)} dahil)`
+      ? `${fmtTrDayLong(ymdAddDays(g.date, -(g.days - 1)))} – ${fmtTrDayLong(g.date)} (${g.days} gün)`
       : (g.is_today ? `Bugün — ${fmtTrDayLong(g.date)}` : fmtTrDayLong(g.date));
     const chip = (key, label, n, extra = "") =>
       `<span class="chip ${n ? "" : "zero"} ${state.draftStep === key ? "active" : ""} ${extra}" onclick="setDraftStep('${key}')" title="Listeyi bu türe göre filtrele">${label}: <b>${n}</b></span>`;
@@ -1257,13 +1291,23 @@
 
   async function loadDrafts() {
     if (!state.draftDay) state.draftDay = trDateStr(0);
+    if (!state.businessDays) {
+      try {
+        const st = await api("/api/settings");
+        state.businessDays = String(st.business_days ?? "1,2,3,4,5").split(",").map(x => Number(x.trim())).filter(n => n >= 1 && n <= 7);
+      } catch (e) { state.businessDays = [1, 2, 3, 4, 5]; }
+    }
     const status = document.getElementById("draft-status").value;
     if (status !== "sent" && status !== "failed" && state.draftStep) state.draftStep = "";
     if (status === "sent" && state.draftStep === "failed") state.draftStep = "";
-    document.getElementById("draft-date").value = state.draftDay;
+    const fromYmd = ymdAddDays(state.draftDay, -(state.draftDays - 1));
+    document.getElementById("draft-date").value = state.draftDays === 1 ? state.draftDay : "";
+    document.getElementById("draft-from").value = fromYmd;
+    document.getElementById("draft-to").value = state.draftDay;
     document.querySelectorAll(".day-bar [data-day]").forEach(b => {
       const k = b.dataset.day;
       const on = (k === "week" && state.draftDays === 7 && state.draftDay === trDateStr(0)) ||
+        (k === "month" && state.draftDays === 30 && state.draftDay === trDateStr(0)) ||
         (k === "today" && state.draftDays === 1 && state.draftDay === trDateStr(0)) ||
         (k === "yesterday" && state.draftDays === 1 && state.draftDay === trDateStr(-1));
       b.classList.toggle("active", on);
@@ -1293,7 +1337,8 @@
     const trNow = new Date(new Date().toLocaleString("en-US", { timeZone: "Europe/Istanbul" }));
     const nextWd = new Date(trNow);
     nextWd.setDate(nextWd.getDate() + 1);
-    while (nextWd.getDay() === 0 || nextWd.getDay() === 6) nextWd.setDate(nextWd.getDate() + 1);
+    const allowedDays = state.businessDays && state.businessDays.length ? state.businessDays : [1, 2, 3, 4, 5];
+    for (let i = 0; i < 7 && !allowedDays.includes(nextWd.getDay() || 7); i++) nextWd.setDate(nextWd.getDate() + 1);
     const nextWdStr = nextWd.toLocaleDateString("tr-TR", { day: "2-digit", month: "2-digit", year: "numeric" });
 
     box.innerHTML = rows.map(d => `
@@ -2184,6 +2229,11 @@
     document.getElementById("set-bh-start").value = s.business_hours_start || "08:30";
     document.getElementById("set-bh-end").value = s.business_hours_end || "17:30";
     document.getElementById("set-bh-enabled").checked = s.business_hours_enabled === "true";
+    const bd = String(s.business_days ?? "1,2,3,4,5").split(",").map(x => x.trim());
+    state.businessDays = bd.filter(x => /^[1-7]$/.test(x)).map(Number);
+    document.getElementById("set-bd-weekdays").checked = ["1", "2", "3", "4", "5"].every(d => bd.includes(d));
+    document.getElementById("set-bd-sat").checked = bd.includes("6");
+    document.getElementById("set-bd-sun").checked = bd.includes("7");
     document.getElementById("set-jitter-min").value = s.min_jitter_seconds || "180";
     document.getElementById("set-jitter-max").value = s.max_jitter_seconds || "420";
     document.getElementById("set-archive-days").value = s.archive_after_day12_days || "3";
@@ -2395,6 +2445,13 @@
   }
 
   async function saveGeneralSettings() {
+    const businessDays = [
+      ...(document.getElementById("set-bd-weekdays").checked ? [1, 2, 3, 4, 5] : []),
+      ...(document.getElementById("set-bd-sat").checked ? [6] : []),
+      ...(document.getElementById("set-bd-sun").checked ? [7] : []),
+    ];
+    if (!businessDays.length) return toast("En az bir gönderim günü seçin.", true);
+    state.businessDays = businessDays;
     await api("/api/settings", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -2406,6 +2463,7 @@
           business_hours_start: document.getElementById("set-bh-start").value,
           business_hours_end: document.getElementById("set-bh-end").value,
           business_hours_enabled: document.getElementById("set-bh-enabled").checked ? "true" : "false",
+          business_days: businessDays.join(","),
           min_jitter_seconds: document.getElementById("set-jitter-min").value,
           max_jitter_seconds: document.getElementById("set-jitter-max").value,
           archive_after_day12_days: document.getElementById("set-archive-days").value,
