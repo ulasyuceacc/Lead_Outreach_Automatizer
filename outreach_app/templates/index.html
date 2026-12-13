@@ -50,7 +50,7 @@
     .app-shell {
       display: grid;
       grid-template-columns: 215px minmax(0, 1fr);
-      min-height: calc(100vh - 54px);
+      min-height: calc(100vh - var(--topbar-h, 54px));
     }
     .sidebar {
       background: var(--panel-2);
@@ -60,8 +60,8 @@
       flex-direction: column;
       gap: 4px;
       position: sticky;
-      top: 54px;
-      height: calc(100vh - 54px);
+      top: var(--topbar-h, 54px);
+      height: calc(100vh - var(--topbar-h, 54px));
       overflow-y: auto;
     }
     .nav-btn {
@@ -115,7 +115,7 @@
     th { background: var(--panel-2); color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .03em; }
     tr.overdue-row { background: var(--red-bg) !important; }
     tr.overdue-row td { border-bottom-color: var(--red-border); }
-    tr.overdue-row td:first-child { border-left: 4px solid var(--red); }
+    tr.overdue-row td:first-child { box-shadow: inset 4px 0 0 var(--red); }
     .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
     table.compact-table { table-layout: fixed; width: 100%; font-size: 12px; }
     table.compact-table th, table.compact-table td {
@@ -129,20 +129,22 @@
     .split { display: grid; grid-template-columns: 330px minmax(0, 1fr); gap: 14px; min-height: 520px; }
     .split > * { min-width: 0; }
     @media (max-width: 960px) { .split { grid-template-columns: 1fr; } }
-    /* Unified inbox fills the viewport; list and reader scroll independently */
     /* Tracking panel fills the viewport; table scrolls inside with header + filter row pinned */
-    #tab-tracking > .card { display: flex; flex-direction: column; height: calc(100vh - 54px - 28px); min-height: 420px; margin-bottom: 0; }
+    #tab-tracking > .card { display: flex; flex-direction: column; height: calc(100vh - var(--topbar-h, 54px) - 28px); min-height: 420px; margin-bottom: 0; }
     #tab-tracking .toolbar { flex-shrink: 0; }
     #trk-table-wrap { flex: 1; min-height: 0; overflow: auto; }
-    #trk-table-wrap thead { position: sticky; top: 0; z-index: 5; }
-    /* separate borders: collapsed borders don't travel with a sticky header, letting rows show through */
+    /* separate borders: collapsed borders don't travel with sticky cells, letting rows show through */
     #trk-table-wrap table { border-collapse: separate; border-spacing: 0; }
-    #trk-table-wrap thead { background: var(--panel); box-shadow: 0 1px 0 var(--border); }
+    /* sticky on th (widest browser support); filter row sits right under the title row */
+    #trk-table-wrap thead th { position: sticky; top: 0; z-index: 5; }
+    #trk-table-wrap thead tr.flt-row th { top: var(--trk-head-h, 37px); }
+    #trk-table-wrap thead tr:last-child th { box-shadow: 0 1px 0 var(--border); }
     @media (max-width: 960px) {
       #tab-tracking > .card { height: auto; }
       #trk-table-wrap { max-height: 70vh; }
     }
-    #tab-inbox > .card { display: flex; flex-direction: column; height: calc(100vh - 54px - 28px); min-height: 520px; margin-bottom: 0; }
+    /* Unified inbox fills the viewport; list and reader scroll independently */
+    #tab-inbox > .card { display: flex; flex-direction: column; height: calc(100vh - var(--topbar-h, 54px) - 28px); min-height: 520px; margin-bottom: 0; }
     #tab-inbox .toolbar { flex-shrink: 0; }
     #tab-inbox .split { flex: 1; min-height: 0; grid-template-columns: minmax(340px, 30%) minmax(0, 1fr); }
     #inbox-list { height: 100%; overflow-y: auto; }
@@ -2259,6 +2261,26 @@
     return String(s || "").replace(/[&<>"']/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
   }
   function escAttr(s) { return esc(s).replace(/\n/g, " "); }
+
+  // Live layout heights: the topbar wraps on medium widths and the header row height depends on fonts
+  function watchLayoutHeights() {
+    const root = document.documentElement;
+    const topbar = document.querySelector(".topbar");
+    const trkHead = document.querySelector("#trk-table-wrap thead tr:first-child");
+    const sync = () => {
+      if (topbar) root.style.setProperty("--topbar-h", topbar.offsetHeight + "px");
+      if (trkHead && trkHead.offsetHeight) root.style.setProperty("--trk-head-h", trkHead.offsetHeight + "px");
+    };
+    sync();
+    if (window.ResizeObserver) {
+      const ro = new ResizeObserver(sync);
+      if (topbar) ro.observe(topbar);
+      if (trkHead) ro.observe(trkHead);
+    } else {
+      window.addEventListener("resize", sync);
+    }
+  }
+  watchLayoutHeights();
 
   // Init
   (async function init() {
