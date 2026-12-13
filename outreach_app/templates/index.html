@@ -144,6 +144,24 @@
       #tab-tracking > .card, #tab-leads > .card { height: auto; }
       .sticky-table-wrap { max-height: 70vh; }
     }
+    /* Draft queue: day digest + sent table */
+    .day-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+    .day-bar .btn.active { background: var(--accent); color: #fff; }
+    .digest { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; margin-bottom: 14px; }
+    .digest h3 { margin: 0 0 8px; font-size: 15px; }
+    .digest .chips { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+    .digest .chip { background: var(--bg); border: 1px solid var(--border); border-radius: 999px; padding: 4px 11px; font-size: 12.5px; cursor: pointer; color: var(--text); }
+    .digest .chip b { font-size: 13.5px; }
+    .digest .chip.active { border-color: var(--accent); background: rgba(59,130,246,.18); }
+    .digest .chip.zero { opacity: .55; }
+    .digest .chip.err b { color: #fca5a5; }
+    .digest .note { font-size: 12.5px; color: var(--muted); margin: 3px 0; }
+    .digest .plan { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border); font-size: 13px; }
+    .digest .plan ul { margin: 6px 0 0; padding-left: 18px; }
+    .digest .plan li { margin: 3px 0; }
+    #sent-table tbody tr.sent-row { cursor: pointer; }
+    #sent-table tbody tr.sent-row:hover td { background: rgba(148,163,184,.06); }
+    #sent-table tr.sent-body td { white-space: pre-wrap; background: var(--bg); font-size: 12.5px; line-height: 1.5; }
     /* Unified inbox fills the viewport; list and reader scroll independently */
     #tab-inbox > .card { display: flex; flex-direction: column; height: calc(100vh - var(--topbar-h, 54px) - 28px); min-height: 520px; margin-bottom: 0; }
     #tab-inbox .toolbar { flex-shrink: 0; }
@@ -356,6 +374,15 @@
           <div id="bulk-send-fill" style="height:100%; width:0%; background:var(--green); transition:width .25s;"></div>
         </div>
       </div>
+      <div class="day-bar">
+        <span class="muted">Gün:</span>
+        <input type="date" id="draft-date" onchange="setDraftDay(this.value, 1)" />
+        <button class="btn secondary sm" data-day="today" onclick="setDraftDay(trDateStr(0), 1)">Bugün</button>
+        <button class="btn secondary sm" data-day="yesterday" onclick="setDraftDay(trDateStr(-1), 1)">Dün</button>
+        <button class="btn secondary sm" data-day="week" onclick="setDraftDay(trDateStr(0), 7)">Son 7 Gün</button>
+        <span class="muted" id="draft-day-hint"></span>
+      </div>
+      <div id="draft-digest" class="digest"><span class="muted">Özet yükleniyor...</span></div>
       <div id="drafts-list"></div>
     </div>
   </div>
@@ -883,6 +910,9 @@
     inboxConvs: [],
     selectedConvKey: null,
     openConvArgs: null,
+    draftDay: null,   // TR date YYYY-MM-DD (set on first load)
+    draftDays: 1,
+    draftStep: "",    // "" | "1" | "3" | "7" | "12" | "failed"
   };
 
   const STAGE_LABELS = {
@@ -1154,12 +1184,106 @@
   }
 
   // --- DRAFTS QUEUE ---
+  // TR calendar date string, offset in days from today
+  function trDateStr(offsetDays) {
+    const d = new Date(Date.now() + offsetDays * 86400000);
+    return d.toLocaleDateString("en-CA", { timeZone: "Europe/Istanbul" });
+  }
+  function fmtTrTime(iso) {
+    if (!iso) return "—";
+    return new Date(iso).toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Istanbul" });
+  }
+  function fmtTrDayLong(ymd) {
+    return new Date(ymd + "T12:00:00+03:00").toLocaleDateString("tr-TR", { day: "numeric", month: "long", weekday: "long", timeZone: "Europe/Istanbul" });
+  }
+  const STEP_NAMES = { "1": "1. gün (yeni kişi)", "3": "3. gün takip", "7": "7. gün takip", "12": "12. gün takip" };
+
+  function setDraftDay(ymd, days) {
+    if (!ymd) return;
+    state.draftDay = ymd;
+    state.draftDays = days;
+    state.draftStep = "";
+    const statusSel = document.getElementById("draft-status");
+    if (statusSel.value === "draft") statusSel.value = "sent";
+    loadDrafts();
+  }
+
+  function setDraftStep(step) {
+    state.draftStep = state.draftStep === step ? "" : step;
+    document.getElementById("draft-status").value = state.draftStep === "failed" ? "failed" : "sent";
+    loadDrafts();
+  }
+
+  async function loadDraftDigest() {
+    const box = document.getElementById("draft-digest");
+    let g;
+    try {
+      g = await api(`/api/drafts/digest?date=${state.draftDay}&days=${state.draftDays}`);
+    } catch (e) {
+      box.innerHTML = `<span class="muted">Özet alınamadı: ${esc(e.message)}</span>`;
+      return;
+    }
+    const title = g.days > 1
+      ? `Son ${g.days} gün (${fmtTrDayLong(g.date)} dahil)`
+      : (g.is_today ? `Bugün — ${fmtTrDayLong(g.date)}` : fmtTrDayLong(g.date));
+    const chip = (key, label, n, extra = "") =>
+      `<span class="chip ${n ? "" : "zero"} ${state.draftStep === key ? "active" : ""} ${extra}" onclick="setDraftStep('${key}')" title="Listeyi bu türe göre filtrele">${label}: <b>${n}</b></span>`;
+    const chips = ["1", "3", "7", "12"].map(k => chip(k, STEP_NAMES[k], g.by_step[k] || 0)).join("") +
+      chip("failed", "Hatalı", g.failed, "err");
+    const windows = g.days === 1 ? ["1", "3", "7", "12"].filter(k => g.step_window[k]).map(k => {
+      const [a, b] = g.step_window[k];
+      const range = fmtTrTime(a) === fmtTrTime(b) ? fmtTrTime(a) : `${fmtTrTime(a)}–${fmtTrTime(b)}`;
+      return `<div class="note">• ${STEP_NAMES[k]}: ${g.by_step[k]} adet, ${range} arasında gönderildi.</div>`;
+    }).join("") : "";
+
+    let plan = "";
+    if (g.plan) {
+      const p = g.plan;
+      const pend = ["1", "3", "7", "12"].filter(k => p.pending_by_step[k]).map(k => `${p.pending_by_step[k]} × ${STEP_NAMES[k]}`).join(", ");
+      const nextTxt = p.next_send_at && p.remaining_today > 0 ? ` Sıradaki gönderim yaklaşık ${fmtTrTime(p.next_send_at)}.` : "";
+      plan = `<div class="plan">
+        <b>Kalan plan:</b> Bugün <b>${p.remaining_today}</b> e-posta daha gidecek.${nextTxt}
+        Kuyrukta <b>${p.pending_total}</b> taslak bekliyor${pend ? ` (${pend})` : ""}.
+        ${p.reasons.length ? `<ul>${p.reasons.map(r => `<li>${esc(r.replace(/(\d{4}-\d{2}-\d{2}T[^)\s]+)/, (m) => fmtDateTimeFull(m)))}</li>`).join("")}</ul>` : ""}
+        <div class="note">Hesap durumu: ${p.per_account.map(a => `${esc(a.email)} ${a.sent_today} gönderildi`).join(" · ")}</div>
+      </div>`;
+    }
+    box.innerHTML = `
+      <h3>${esc(title)} — ${g.sent_total} e-posta gönderildi</h3>
+      <div class="chips">${chips}</div>
+      ${windows}
+      ${plan}`;
+  }
+
   async function loadDrafts() {
+    if (!state.draftDay) state.draftDay = trDateStr(0);
     const status = document.getElementById("draft-status").value;
-    const rows = await api(`/api/drafts?status=${status}`);
+    if (status !== "sent" && status !== "failed" && state.draftStep) state.draftStep = "";
+    if (status === "sent" && state.draftStep === "failed") state.draftStep = "";
+    document.getElementById("draft-date").value = state.draftDay;
+    document.querySelectorAll(".day-bar [data-day]").forEach(b => {
+      const k = b.dataset.day;
+      const on = (k === "week" && state.draftDays === 7 && state.draftDay === trDateStr(0)) ||
+        (k === "today" && state.draftDays === 1 && state.draftDay === trDateStr(0)) ||
+        (k === "yesterday" && state.draftDays === 1 && state.draftDay === trDateStr(-1));
+      b.classList.toggle("active", on);
+    });
+    const dated = status === "sent" || status === "failed" || status === "cancelled";
+    document.getElementById("draft-day-hint").textContent = dated
+      ? "Liste seçilen güne göre filtreleniyor."
+      : "Onay bekleyen taslaklar tarihten bağımsız olarak hepsi listelenir.";
+    loadDraftDigest();
+
+    const stepQ = state.draftStep && state.draftStep !== "failed" ? `&step=${state.draftStep}` : "";
+    const dateQ = dated ? `&date=${state.draftDay}&days=${state.draftDays}` : "";
+    const rows = await api(`/api/drafts?status=${status}${dateQ}${stepQ}`);
     const box = document.getElementById("drafts-list");
     if (!rows.length) {
-      box.innerHTML = `<div class="muted">Bu durumda taslak bulunmuyor.</div>`;
+      box.innerHTML = `<div class="muted">${dated ? "Seçilen gün için bu durumda kayıt bulunmuyor." : "Bu durumda taslak bulunmuyor."}</div>`;
+      return;
+    }
+    if (dated) {
+      renderSentTable(box, rows, status);
       return;
     }
     const accOpts = (selId) =>
@@ -1179,7 +1303,7 @@
             ${d.status !== "sent" ? `<input type="checkbox" class="draft-chk" value="${d.id}" />` : ""}
             <span class="badge blue">${d.step_day}. Gün</span>
             ${d.ab_variant ? `<span class="badge amber">A/B: ${d.ab_variant}</span>` : ""}
-            ${d.status === "draft" && d.step_day === 1 ? `<span class="badge" style="color:#fcd34d;" title="Günlük 25 yeni adres limiti dolduysa yarın 08:30 TR'de gönderilebilir">Plan: ${fmtDate(d.scheduled_for)} / Kota dolduysa ${nextWdStr} 08:30</span>` : ""}
+            ${d.status === "draft" && d.step_day === 1 ? `<span class="badge" style="color:#fcd34d;" title="Hesap başına günlük yeni kişi kotası dolduysa sonraki güne kalır">Plan: ${fmtMsgTime(d.scheduled_for)} / Kota dolduysa ${nextWdStr}</span>` : ""}
             <b>${esc(d.contact_name)}</b> — ${esc(d.company_name)}
             <span class="muted">&lt;${esc(d.to_email)}&gt;</span>
             ${d.ai_personalized ? `<span class="badge green">AI Kişiselleştirildi</span>` : ""}
@@ -1192,7 +1316,7 @@
               <button class="btn green sm" onclick="sendOneDraft(${d.id})">Gönder</button>
               <button class="btn red sm" onclick="deleteDraft(${d.id})">Sil</button>
             ` : `
-              <span class="badge">${esc(d.status)} ${d.sent_at ? fmtDate(d.sent_at) : ""}</span>
+              <span class="badge">${esc(d.status)} ${d.sent_at ? fmtMsgTime(d.sent_at) : ""}</span>
               ${d.status !== "sent" ? `<button class="btn red sm" onclick="deleteDraft(${d.id})">Sil</button>` : ""}
             `}
           </div>
@@ -1202,6 +1326,43 @@
         <textarea id="d-body-${d.id}" rows="6" style="width:100%;" ${d.status !== "draft" ? "readonly" : ""}>${esc(d.body)}</textarea>
       </div>
     `).join("");
+  }
+
+  function renderSentTable(box, rows, status) {
+    const timeCol = status === "sent" ? "sent_at" : "updated_at";
+    const multiDay = state.draftDays > 1;
+    box.innerHTML = `
+      <div class="muted" style="margin-bottom:6px;">${rows.length} kayıt · satıra tıklayınca e-postanın tamamı açılır</div>
+      <div class="table-wrap sticky-table-wrap" style="max-height:62vh;">
+        <table class="compact-table" id="sent-table">
+          <thead><tr>
+            <th style="width:${multiDay ? 120 : 64}px;">${multiDay ? "Tarih" : "Saat"}</th>
+            <th style="width:124px;">Tür</th>
+            <th style="width:22%;">Kişi — Şirket</th>
+            <th style="width:20%;">Alıcı</th>
+            <th style="width:16%;">Gönderen hesap</th>
+            <th>${status === "sent" ? "Konu" : "Hata"}</th>
+          </tr></thead>
+          <tbody>${rows.map(d => `
+            <tr class="sent-row" onclick="toggleSentBody(${d.id})">
+              <td>${multiDay ? esc(fmtMsgTime(d[timeCol])) : fmtTrTime(d[timeCol])}</td>
+              <td><span class="badge ${d.step_day === 1 ? "amber" : "blue"}">${esc(STEP_NAMES[String(d.step_day)] || d.step_day + ". gün")}</span></td>
+              <td title="${escAttr(d.contact_name + " — " + d.company_name)}"><b>${esc(d.contact_name)}</b> — ${esc(d.company_name)}</td>
+              <td title="${escAttr(d.to_email)}">${esc(d.to_email)}</td>
+              <td title="${escAttr(d.account_email)}">${esc(d.account_email)}</td>
+              <td title="${escAttr(status === "sent" ? d.subject : d.error_message)}">${esc(status === "sent" ? d.subject : (d.error_message || d.subject))}</td>
+            </tr>
+            <tr class="sent-body" id="sent-body-${d.id}" style="display:none;"><td colspan="6"><b>${esc(d.subject)}</b>\n\n${esc(d.body)}</td></tr>
+          `).join("")}</tbody>
+        </table>
+      </div>`;
+    const head = box.querySelector("thead tr");
+    if (head) box.querySelector(".sticky-table-wrap").style.setProperty("--head-h", head.offsetHeight + "px");
+  }
+
+  function toggleSentBody(id) {
+    const tr = document.getElementById(`sent-body-${id}`);
+    if (tr) tr.style.display = tr.style.display === "none" ? "" : "none";
   }
 
   async function saveDraft(id) {
