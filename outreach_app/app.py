@@ -6,7 +6,7 @@ import json
 import os
 import secrets
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +42,7 @@ from .services.scheduler_service import (
     send_draft_now,
     start_bulk_send_job,
 )
-from .services.settings_service import ensure_seed_data, get_all_settings, set_setting, tr_today_str
+from .services.settings_service import TR_TZ, ensure_seed_data, get_all_settings, set_setting, tr_today_str
 from .services.verifier_service import get_mv_credits, get_mv_job_status, start_mv_verification_job, verify_leads_with_millionverifier
 
 # Allow OAuth2 on http://127.0.0.1 for local desktop usage
@@ -343,8 +343,8 @@ def list_accounts(db: Session = Depends(get_db)):
             "smtp_port": a.smtp_port,
             "imap_host": a.imap_host,
             "imap_port": a.imap_port,
-            "last_sync_at": a.last_sync_at.isoformat() if a.last_sync_at else None,
-            "last_send_at": a.last_send_at.isoformat() if a.last_send_at else None,
+            "last_sync_at": _iso_utc(a.last_sync_at),
+            "last_send_at": _iso_utc(a.last_send_at),
             "status_message": a.status_message,
         }
         for a in accs
@@ -625,9 +625,9 @@ def list_tracking(
                 "telefon": c.contact_phone,
                 "rol": c.contact_role,
                 "kanal": c.channel,
-                "son_mesaj_tarihi": c.last_message_at.isoformat() if c.last_message_at else None,
+                "son_mesaj_tarihi": _iso_utc(c.last_message_at),
                 "asama": c.stage,
-                "sonraki_adim_tarihi": ns.isoformat() if ns else None,
+                "sonraki_adim_tarihi": _iso_utc(ns),
                 "is_overdue": is_overdue,
                 "sequence_status": c.sequence_status,
                 "current_step_day": c.current_step_day,
@@ -741,40 +741,179 @@ def delete_tracking(campaign_id: int, db: Session = Depends(get_db)):
 # Draft & Approval Queue (Manual Send now, Auto-Send toggleable)
 # ---------------------------------------------------------------------------
 
+def _tr_day(dt: datetime) -> str:
+    """TR calendar day (YYYY-MM-DD) of a stored UTC datetime."""
+    aware = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    return aware.astimezone(TR_TZ).strftime("%Y-%m-%d")
+
+
+def _tr_range(date_str: str, days: int) -> tuple[datetime, datetime, date]:
+    """[start, end) in naive UTC (as SQLite stores it) for `days` TR days ending on date_str (inclusive)."""
+    try:
+        last = date.fromisoformat((date_str or "").strip())
+    except ValueError:
+        last = datetime.now(TR_TZ).date()
+    days = max(1, min(int(days or 1), 90))
+    first = last - timedelta(days=days - 1)
+    start = datetime(first.year, first.month, first.day, tzinfo=TR_TZ).astimezone(timezone.utc).replace(tzinfo=None)
+    end = datetime(last.year, last.month, last.day, tzinfo=TR_TZ).astimezone(timezone.utc).replace(tzinfo=None) + timedelta(days=1)
+    return start, end, last
+
+
+def _draft_row(d: DraftMessage, c: OutreachCampaign | None, acc_map: dict[int, str]) -> dict[str, Any]:
+    return {
+        "id": d.id,
+        "campaign_id": d.campaign_id,
+        "account_id": d.account_id,
+        "account_email": acc_map.get(d.account_id, "(Hesap atanmadı)"),
+        "contact_name": c.contact_name if c else "",
+        "company_name": c.company_name if c else "",
+        "sector_key": c.sector_key if c else "genel",
+        "step_day": d.step_day,
+        "to_email": d.to_email,
+        "subject": d.subject,
+        "body": d.body,
+        "status": d.status,
+        "scheduled_for": _iso_utc(d.scheduled_for),
+        "sent_at": _iso_utc(d.sent_at),
+        "updated_at": _iso_utc(d.updated_at),
+        "error_message": d.error_message,
+        "ai_personalized": d.ai_personalized,
+        "ab_test_id": d.ab_test_id,
+        "ab_variant": d.ab_variant or "",
+    }
+
+
 @app.get("/api/drafts")
-def list_drafts(status: str = Query("draft"), db: Session = Depends(get_db)):
+def list_drafts(
+    status: str = Query("draft"),
+    date_str: str = Query("", alias="date"),
+    days: int = Query(1),
+    step: str = Query(""),
+    db: Session = Depends(get_db),
+):
     q = db.query(DraftMessage)
     if status != "all":
         q = q.filter(DraftMessage.status == status)
-    rows = q.order_by(DraftMessage.scheduled_for.asc(), DraftMessage.id.desc()).limit(300).all()
+    if step.strip().isdigit():
+        q = q.filter(DraftMessage.step_day == int(step.strip()))
+    if status in ("sent", "failed", "cancelled"):
+        # Date filter applies to finished drafts only (by send / last-attempt time, TR calendar day)
+        ts_col = DraftMessage.sent_at if status == "sent" else DraftMessage.updated_at
+        if date_str.strip():
+            start, end, _ = _tr_range(date_str, days)
+            q = q.filter(ts_col >= start, ts_col < end)
+            rows = q.order_by(ts_col.desc(), DraftMessage.id.desc()).all()
+        else:
+            rows = q.order_by(ts_col.desc(), DraftMessage.id.desc()).limit(300).all()
+    else:
+        rows = q.order_by(DraftMessage.scheduled_for.asc(), DraftMessage.id.desc()).limit(300).all()
     acc_map = {a.id: a.email for a in db.query(EmailAccount).all()}
-    camp_map = {c.id: c for c in db.query(OutreachCampaign).all()}
+    camp_ids = {d.campaign_id for d in rows}
+    camp_map = {c.id: c for c in db.query(OutreachCampaign).filter(OutreachCampaign.id.in_(camp_ids)).all()} if camp_ids else {}
+    return [_draft_row(d, camp_map.get(d.campaign_id), acc_map) for d in rows]
 
-    out = []
-    for d in rows:
-        c = camp_map.get(d.campaign_id)
-        out.append(
-            {
-                "id": d.id,
-                "campaign_id": d.campaign_id,
-                "account_id": d.account_id,
-                "account_email": acc_map.get(d.account_id, "(Hesap atanmadı)"),
-                "contact_name": c.contact_name if c else "",
-                "company_name": c.company_name if c else "",
-                "sector_key": c.sector_key if c else "genel",
-                "step_day": d.step_day,
-                "to_email": d.to_email,
-                "subject": d.subject,
-                "body": d.body,
-                "status": d.status,
-                "scheduled_for": d.scheduled_for.isoformat() if d.scheduled_for else None,
-                "sent_at": d.sent_at.isoformat() if d.sent_at else None,
-                "error_message": d.error_message,
-                "ai_personalized": d.ai_personalized,
-                "ab_test_id": d.ab_test_id,
-                "ab_variant": d.ab_variant or "",
-            }
+
+@app.get("/api/drafts/digest")
+def drafts_digest(date_str: str = Query("", alias="date"), days: int = Query(1), db: Session = Depends(get_db)):
+    """Day summary for the draft queue: what went out (by sequence step) and, for today, what is still planned and why."""
+    days = max(1, min(int(days or 1), 90))
+    start, end, last = _tr_range(date_str, days)
+    sent = (
+        db.query(DraftMessage)
+        .filter(DraftMessage.status == "sent", DraftMessage.sent_at >= start, DraftMessage.sent_at < end)
+        .all()
+    )
+    by_step: dict[str, int] = {"1": 0, "3": 0, "7": 0, "12": 0}
+    step_window: dict[str, list[str]] = {}
+    for d in sent:
+        k = str(d.step_day)
+        by_step[k] = by_step.get(k, 0) + 1
+        iso = _iso_utc(d.sent_at)
+        w = step_window.setdefault(k, [iso, iso])
+        w[0], w[1] = min(w[0], iso), max(w[1], iso)
+    failed = (
+        db.query(DraftMessage)
+        .filter(DraftMessage.status == "failed", DraftMessage.updated_at >= start, DraftMessage.updated_at < end)
+        .count()
+    )
+    today = datetime.now(TR_TZ).date()
+    out: dict[str, Any] = {
+        "date": last.isoformat(),
+        "days": days,
+        "is_today": days == 1 and last == today,
+        "sent_total": len(sent),
+        "by_step": by_step,
+        "step_window": step_window,
+        "failed": failed,
+        "plan": None,
+    }
+    if not out["is_today"]:
+        return out
+
+    st = get_auto_send_status(db)
+    settings = get_all_settings(db)
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    pending = db.query(DraftMessage).filter(DraftMessage.status == "draft").all()
+    pend_by_step: dict[str, int] = {}
+    due_by_step: dict[str, int] = {}
+    next_due = None
+    for d in pending:
+        k = str(d.step_day)
+        pend_by_step[k] = pend_by_step.get(k, 0) + 1
+        sf = d.scheduled_for.replace(tzinfo=None) if d.scheduled_for else None
+        if sf is None or sf <= now_naive:
+            due_by_step[k] = due_by_step.get(k, 0) + 1
+        elif next_due is None or sf < next_due:
+            next_due = sf
+
+    new_limit = int(settings.get("daily_new_leads_limit", "3") or 3)
+    hours_on = settings.get("business_hours_enabled", "true").lower() == "true"
+    reasons: list[str] = []
+    if not st["enabled"]:
+        reasons.append("Otomatik gönderim kapalı; taslaklar siz 'Gönder' demeden çıkmaz.")
+    elif not st["within_hours"]:
+        reasons.append(f"Mesai saatleri dışındayız ({settings.get('business_hours_start', '08:30')}–{settings.get('business_hours_end', '17:30')}).")
+    day1_due = due_by_step.get("1", 0)
+    day1_cap = sum(a["day1_left"] for a in st["per_account"])
+    if day1_due and day1_cap == 0:
+        reasons.append(
+            f"{day1_due} adet 1. gün taslağı bekliyor: {len(st['per_account'])} hesabın günlük yeni kişi kotası "
+            f"(hesap başına {new_limit}) doldu."
         )
+    elif day1_due > day1_cap:
+        reasons.append(f"Bugün {day1_cap} yeni kişiye daha gönderilebilir; kalan {day1_due - day1_cap} adet 1. gün taslağı sonraki günlere kalacak.")
+    full_accounts = [
+        a.email
+        for a in db.query(EmailAccount).filter(EmailAccount.is_active == True).all()  # noqa: E712
+        if a.sent_today >= a.daily_limit
+    ]
+    if full_accounts:
+        reasons.append(f"Günlük toplam limiti dolan hesap: {', '.join(full_accounts)}.")
+    not_due = sum(pend_by_step.values()) - sum(due_by_step.values())
+    if not_due and next_due:
+        reasons.append(f"{not_due} taslağın vadesi henüz gelmedi (ilki {_iso_utc(next_due)}).")
+    if st["remaining_today"] == 0 and sum(pend_by_step.values()):
+        when = (
+            f"bir sonraki mesai başlangıcında ({settings.get('business_hours_start', '08:30')})"
+            if hours_on
+            else "gece yarısından (00:00) sonra"
+        )
+        reasons.append(f"Kuyruktaki taslaklar {when} gönderilmeye devam edecek.")
+
+    out["plan"] = {
+        "enabled": st["enabled"],
+        "within_hours": st["within_hours"],
+        "remaining_today": st["remaining_today"],
+        "pending_total": st["pending_total"],
+        "pending_by_step": pend_by_step,
+        "due_by_step": due_by_step,
+        "next_send_at": st["next_send_at"],
+        "daily_new_leads_limit": new_limit,
+        "business_hours_enabled": hours_on,
+        "per_account": st["per_account"],
+        "reasons": reasons,
+    }
     return out
 
 
@@ -1344,7 +1483,7 @@ def search_leads(
                 "is_archived": bool(l.is_archived),
                 "mv_status": l.mv_status or "unverified",
                 "mv_subresult": l.mv_subresult or "",
-                "mv_verified_at": l.mv_verified_at.isoformat() if l.mv_verified_at else None,
+                "mv_verified_at": _iso_utc(l.mv_verified_at),
             }
             for l in rows
         ],
@@ -1469,15 +1608,15 @@ def api_reports_overview(db: Session = Depends(get_db)):
     daily_sent: Counter[str] = Counter()
     for d in sent_drafts:
         if d.sent_at:
-            daily_sent[d.sent_at.strftime("%Y-%m-%d")] += 1
+            daily_sent[_tr_day(d.sent_at)] += 1
     daily_replies: Counter[str] = Counter()
     for m in db.query(InboxMessage).filter(InboxMessage.is_campaign_reply == True).all():  # noqa: E712
         if m.received_at:
-            daily_replies[m.received_at.strftime("%Y-%m-%d")] += 1
+            daily_replies[_tr_day(m.received_at)] += 1
 
     daily_trend = []
     for i in range(13, -1, -1):
-        day_str = (now - timedelta(days=i)).strftime("%Y-%m-%d")
+        day_str = (now.astimezone(TR_TZ) - timedelta(days=i)).strftime("%Y-%m-%d")
         daily_trend.append(
             {
                 "date": day_str,
@@ -1659,8 +1798,8 @@ def _compute_ab_test_stats(db: Session, test: AbTest) -> dict[str, Any]:
         "body_b": test.body_b,
         "stats": stats,
         "winner": winner,
-        "created_at": test.created_at.isoformat() if test.created_at else None,
-        "completed_at": test.completed_at.isoformat() if test.completed_at else None,
+        "created_at": _iso_utc(test.created_at),
+        "completed_at": _iso_utc(test.completed_at),
     }
 
 
