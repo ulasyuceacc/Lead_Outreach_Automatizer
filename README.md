@@ -53,6 +53,8 @@ The project consists of two loosely coupled Python packages sharing a standardiz
 Lead_Outreach_Automatizer/
 ├── baslat.bat                        # Windows 1-click launcher (Uvicorn on 127.0.0.1:8050)
 ├── requirements.txt                  # Python dependencies
+├── requirements-dev.txt              # Test dependencies (pytest, httpx)
+├── tests/                            # pytest suite (temporary DB, fake mail servers; never sends real mail)
 ├── .env.example                      # Template for APIFY_API_TOKEN, GEMINI_API_KEY, host/port
 ├── .gitignore                        # Excludes .env, *.key, *.db, *.xlsx, *.csv, input/, outputs/, data/
 │
@@ -77,6 +79,7 @@ Lead_Outreach_Automatizer/
 └── outreach_app/
     ├── app.py                        # FastAPI server, REST APIs, SQLite migrations & APScheduler lifecycle
     ├── config.py                     # Paths, OAuth scopes, Gemini key loader
+    ├── security.py                   # Request guard: Host allow-list + cross-site (CSRF) protection
     ├── crypto.py                     # Fernet encryption for OAuth tokens and SMTP/IMAP passwords
     ├── database.py                   # SQLAlchemy engine & session setup (`outreach_app/data/outreach.db`)
     ├── models.py                     # ORM models: AppSetting, EmailAccount, Lead, SectorTemplate, OutreachCampaign, DraftMessage, InboxMessage, VerifiedEmailCache, AbTest
@@ -108,6 +111,15 @@ Lead_Outreach_Automatizer/
 - **Daily Quotas & Warm-Up Protection:**
   - `default_daily_limit` (default `20` total emails/account/day) and `daily_new_leads_limit` (default `2` during domain warm-up, `5` steady-state = `20 ÷ 4` sequence steps).
   - Unsent Day-1 drafts automatically rebalance to another active account with remaining Day-1 quota.
+  - A follow-up is never sent sooner than 3 days (Day 7) or 4 days (Day 12) after the previous mail actually went out.
+- **Exactly-Once Sending:**
+  - A draft is claimed with one conditional `draft -> sending` update, so auto-send, bulk send and the "Gönder" button can never send it twice.
+  - Failures before the server got the mail keep the draft queued and pause that account for 30 minutes. If the connection breaks mid-send, or the app stops mid-send, the draft becomes `failed` with a `BELİRSİZ:` ("may have been delivered") note and is only retried by hand.
+- **Removing People & Drafts:**
+  - Deleting a follow-up draft skips only that step (`skipped`). Deleting the Day 1 draft of someone never mailed returns the lead to "Hazır".
+  - Anyone already mailed is archived instead of deleted, so they cannot be enrolled again by mistake.
+- **Deleting a Sender Account:** credentials are wiped and the account is hidden; its mail history stays, its follow-ups stop and unsent Day 1 drafts move to other accounts. Connecting the same address again resumes them.
+- **A/B Tests:** texts are locked once a test has sent mail (copy it to start a new one). Re-rendering queued drafts never touches hand-edited or AI-personalized ones.
 - **Once-Only Verification (`VerifiedEmailCache`):**
   - Definitive MillionVerifier results (`ok`, `catch_all`, `invalid`, `disposable`) are cached permanently by email so no email is ever verified twice. Only `unverified` and `unknown` emails can be re-queried.
 
@@ -137,9 +149,9 @@ python -m lead_engine.run --from-apollo-csv "lead_engine/input/leads.csv" --batc
 ## 6. Key REST API Endpoints (`outreach_app/app.py`)
 
 - **Dashboard & Settings:** `GET /api/dashboard`, `GET/PUT /api/settings`, `POST /api/scheduler/tick`
-- **Accounts:** `GET /api/accounts`, `GET /api/oauth/google/start`, `POST /api/accounts/smtp`, `PATCH/DELETE /api/accounts/{id}`, `POST /api/accounts/{id}/sync`
+- **Accounts:** `GET /api/accounts`, `GET /api/oauth/google/start`, `POST /api/accounts/smtp`, `PATCH/DELETE /api/accounts/{id}`, `GET /api/accounts/{id}/delete-impact`, `POST /api/accounts/{id}/sync`
 - **Tracking Panel:** `GET /api/tracking` (supports multi-stage `stages=...`, per-column filters), `POST /api/tracking`, `PATCH/DELETE /api/tracking/{id}`
-- **Draft Queue:** `GET /api/drafts`, `PATCH/DELETE /api/drafts/{id}`, `POST /api/drafts/{id}/send`, `POST /api/drafts/send-bulk` (background random-jitter), `GET /api/drafts/send-bulk/status`, `POST /api/drafts/{id}/ai-personalize`
+- **Draft Queue:** `GET /api/drafts`, `PATCH/DELETE /api/drafts/{id}`, `POST /api/drafts/{id}/send`, `POST /api/drafts/{id}/retry` (failed drafts), `GET /api/drafts/digest`, `POST /api/drafts/send-bulk` (background random-jitter), `GET /api/drafts/send-bulk/status`, `POST /api/drafts/{id}/ai-personalize`
 - **Unified Inbox:** `GET /api/inbox`, `POST /api/inbox/sync-all`, `POST /api/inbox/{id}/reply`, `DELETE /api/inbox/{id}` (soft-discard)
 - **Leads & Verification:** `GET /api/leads`, `GET /api/leads/filter-options`, `POST /api/leads/import`, `POST /api/leads/enroll`, `POST /api/leads/verify-mv`, `GET /api/leads/verify-mv/status`, `POST /api/leads/archive`, `POST /api/leads/delete`
 - **Templates & A/B Tests:** `GET/PUT /api/templates`, `GET/POST /api/ab-tests`, `PATCH/DELETE /api/ab-tests/{id}`, `POST /api/ab-tests/{id}/apply-winner`
@@ -147,7 +159,19 @@ python -m lead_engine.run --from-apollo-csv "lead_engine/input/leads.csv" --batc
 
 ---
 
-## 7. Security & Privacy Notes
+## 7. Tests
 
+```powershell
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+---
+
+## 8. Security & Privacy Notes
+
+- The web app has no login, so keep it on `127.0.0.1`. It rejects unknown `Host` headers and state-changing requests coming from other sites.
+- `GET /api/settings` never returns stored secrets, only whether one is set (`<key>_set`).
+- SMTP and IMAP connections verify the server certificate before the password is sent.
 - Never commit `.env`, `outreach_app/data/` (`outreach.db`, `.fernet.key`), `lead_engine/input/`, or `lead_engine/outputs/`. All are excluded in `.gitignore`.
 - All OAuth2 refresh tokens and SMTP/IMAP passwords are encrypted at rest with Fernet (`outreach_app/crypto.py`).

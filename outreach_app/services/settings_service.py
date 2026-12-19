@@ -72,6 +72,19 @@ def get_all_settings(db: Session) -> dict[str, str]:
     return merged
 
 
+# Never returned by the API: only "is it stored?" is exposed
+SECRET_SETTING_KEYS = ("google_client_secret", "millionverifier_api_key")
+
+
+def get_public_settings(db: Session) -> dict[str, str]:
+    """Settings for the UI: secrets are blanked and replaced by a '<key>_set' flag."""
+    out = get_all_settings(db)
+    for key in SECRET_SETTING_KEYS:
+        out[f"{key}_set"] = "true" if (out.get(key) or "").strip() else "false"
+        out[key] = ""
+    return out
+
+
 def get_setting(db: Session, key: str, default: str = "") -> str:
     row = db.query(AppSetting).filter(AppSetting.key == key).first()
     if row is not None:
@@ -88,6 +101,22 @@ def set_setting(db: Session, key: str, value: str) -> None:
     db.commit()
 
 
+def parse_hhmm(value: str | None) -> int | None:
+    """'08:30' -> minutes since midnight; None when it is not a valid HH:MM time."""
+    m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", (value or "").strip())
+    return int(m.group(1)) * 60 + int(m.group(2)) if m else None
+
+
+def business_window(settings: dict[str, str]) -> tuple[int, int]:
+    """Sending window in minutes. A broken stored value falls back to the defaults, never to 'always open'."""
+    start = parse_hhmm(settings.get("business_hours_start"))
+    end = parse_hhmm(settings.get("business_hours_end"))
+    if start is None or end is None or start >= end:
+        start = parse_hhmm(DEFAULT_SETTINGS["business_hours_start"])
+        end = parse_hhmm(DEFAULT_SETTINGS["business_hours_end"])
+    return start, end
+
+
 def is_within_business_hours(settings: dict[str, str]) -> bool:
     if settings.get("business_hours_enabled", "true").lower() != "true":
         return True
@@ -95,15 +124,8 @@ def is_within_business_hours(settings: dict[str, str]) -> bool:
     allowed_days = {int(x.strip()) for x in settings.get("business_days", "1,2,3,4,5").split(",") if x.strip().isdigit()}
     if now.isoweekday() not in allowed_days:
         return False
-    start_str = settings.get("business_hours_start", "08:30")
-    end_str = settings.get("business_hours_end", "17:30")
-    try:
-        sh, sm = [int(p) for p in start_str.split(":")]
-        eh, em = [int(p) for p in end_str.split(":")]
-    except Exception:
-        return True
-    cur_min = now.hour * 60 + now.minute
-    return (sh * 60 + sm) <= cur_min <= (eh * 60 + em)
+    start, end = business_window(settings)
+    return start <= now.hour * 60 + now.minute <= end
 
 
 def _default_templates_data() -> list[dict[str, Any]]:

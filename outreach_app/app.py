@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -21,28 +22,47 @@ from sqlalchemy.orm import Session
 from .config import APP_BASE_URL, BASE_DIR
 from .crypto import encrypt_secret
 from .database import Base, SessionLocal, engine, get_db
+from .security import LocalRequestGuard
 from .models import AbTest, DraftMessage, EmailAccount, InboxMessage, Lead, OutreachCampaign, SectorTemplate, VerifiedEmailCache
 from .services.ai_service import personalize_draft_with_gemini
 from .services.email_service import (
     backfill_conversations,
     build_google_oauth_flow,
     log_outbound_message,
+    repair_orphan_links,
     send_email_via_account,
     sync_account_inbox,
 )
 from .services.import_service import import_leads_from_bytes, import_leads_from_path
 from .services.scheduler_service import (
+    UNCERTAIN_PREFIX,
+    ab_sent_count,
     cancel_bulk_send_job,
     enroll_leads_into_campaigns,
     generate_due_followup_drafts_and_archive,
     get_auto_send_status,
     get_bulk_send_status,
+    reactivate_sequence,
+    recover_interrupted_sends,
+    release_account,
     reset_daily_counters_if_needed,
     run_periodic_tick,
+    schedule_next_step,
     send_draft_now,
     start_bulk_send_job,
+    sync_ab_test_queued_drafts,
 )
-from .services.settings_service import TR_TZ, ensure_seed_data, get_all_settings, set_setting, tr_today_str
+from .services.settings_service import (
+    DEFAULT_SETTINGS,
+    SECRET_SETTING_KEYS,
+    TR_TZ,
+    ensure_seed_data,
+    get_all_settings,
+    get_public_settings,
+    parse_hhmm,
+    set_setting,
+    tr_today_str,
+)
 from .services.verifier_service import get_mv_credits, get_mv_job_status, start_mv_verification_job, verify_leads_with_millionverifier
 
 # Allow OAuth2 on http://127.0.0.1 for local desktop usage
@@ -50,6 +70,7 @@ os.environ.setdefault("OAUTHLIB_INSECURE_TRANSPORT", "1")
 os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
 
 _oauth_states: dict[str, dict[str, Any]] = {}
+OAUTH_STATE_TTL_SECONDS = 600
 _scheduler = BackgroundScheduler(daemon=True)
 
 
@@ -88,6 +109,13 @@ def _run_sqlite_migrations() -> None:
         if "ab_variant" not in draft_cols:
             conn.execute(text("ALTER TABLE draft_messages ADD COLUMN ab_variant VARCHAR(4) DEFAULT ''"))
 
+        if "is_edited" not in draft_cols:
+            conn.execute(text("ALTER TABLE draft_messages ADD COLUMN is_edited BOOLEAN NOT NULL DEFAULT 0"))
+
+        acc_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(email_accounts)")).fetchall()}
+        if "is_deleted" not in acc_cols:
+            conn.execute(text("ALTER TABLE email_accounts ADD COLUMN is_deleted BOOLEAN NOT NULL DEFAULT 0"))
+
         inbox_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(inbox_messages)")).fetchall()}
         if "is_discarded" not in inbox_cols:
             conn.execute(text("ALTER TABLE inbox_messages ADD COLUMN is_discarded BOOLEAN NOT NULL DEFAULT 0"))
@@ -101,7 +129,9 @@ async def lifespan(_app: FastAPI):
     try:
         ensure_seed_data(db)
         reset_daily_counters_if_needed(db)
+        recover_interrupted_sends(db)
         try:
+            repair_orphan_links(db)
             backfill_conversations(db)
         except Exception as exc:  # noqa: BLE001
             db.rollback()
@@ -110,7 +140,16 @@ async def lifespan(_app: FastAPI):
         db.close()
 
     if not _scheduler.running:
-        _scheduler.add_job(_scheduled_job, "interval", minutes=2, id="outreach_tick", replace_existing=True)
+        _scheduler.add_job(
+            _scheduled_job,
+            "interval",
+            minutes=2,
+            id="outreach_tick",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+            misfire_grace_time=120,
+        )
         _scheduler.start()
     yield
     if _scheduler.running:
@@ -118,6 +157,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Lead_Outreach_Automatizer", version="1.0.0", lifespan=lifespan)
+app.add_middleware(LocalRequestGuard)
 
 
 # ---------------------------------------------------------------------------
@@ -201,6 +241,7 @@ class TemplateUpsert(BaseModel):
 
 class SettingsUpdate(BaseModel):
     values: dict[str, str]
+    clear_secrets: list[str] = []
 
 
 class VerifyMvRequest(BaseModel):
@@ -225,7 +266,15 @@ class AbTestCreate(BaseModel):
 
 class AbTestPatch(BaseModel):
     status: str | None = None
+    name: str | None = None
+    sector_key: str | None = None
     target_total_sends: int | None = None
+    subject_a: str | None = None
+    body_a: str | None = None
+    subject_b: str | None = None
+    body_b: str | None = None
+    sync_queued_drafts: bool = False
+    dry_run: bool = False  # only report how many queued drafts would change
 
 
 class AbTestApplyWinner(BaseModel):
@@ -252,7 +301,7 @@ def get_dashboard(db: Session = Depends(get_db)):
     reset_daily_counters_if_needed(db)
     now = datetime.now(timezone.utc)
     settings = get_all_settings(db)
-    accounts = db.query(EmailAccount).all()
+    accounts = db.query(EmailAccount).filter(EmailAccount.is_deleted == False).all()  # noqa: E712
     total_daily_cap = sum(a.daily_limit for a in accounts if a.is_active)
     sent_today = sum(a.sent_today for a in accounts)
 
@@ -295,15 +344,42 @@ def get_dashboard(db: Session = Depends(get_db)):
 
 @app.get("/api/settings")
 def api_get_settings(db: Session = Depends(get_db)):
-    return get_all_settings(db)
+    return get_public_settings(db)
+
+
+def _validated_settings(db: Session, payload: SettingsUpdate) -> dict[str, str]:
+    """Checks the whole update before anything is written."""
+    values = {k: v for k, v in payload.values.items() if k != "apply_daily_limit_to_all"}
+    for key in SECRET_SETTING_KEYS:
+        values.pop(f"{key}_set", None)
+        if not (values.get(key) or "").strip():
+            values.pop(key, None)  # blank field = keep the stored secret
+    for key in payload.clear_secrets:
+        if key in SECRET_SETTING_KEYS:
+            values[key] = ""
+
+    hours = ("business_hours_start", "business_hours_end")
+    if any(k in values for k in hours):
+        stored = get_all_settings(db)
+        minutes = []
+        for k in hours:
+            m = parse_hhmm(values[k] if k in values else stored.get(k))
+            if m is None and k not in values:
+                m = parse_hhmm(DEFAULT_SETTINGS[k])  # an old broken value must not block saving the other field
+            if m is None:
+                raise HTTPException(status_code=400, detail="Mesai saati SS:DD biçiminde olmalı (ör. 08:30).")
+            if k in values:
+                values[k] = f"{m // 60:02d}:{m % 60:02d}"
+            minutes.append(m)
+        if minutes[0] >= minutes[1]:
+            raise HTTPException(status_code=400, detail="Mesai başlangıcı bitişten önce olmalı.")
+    return values
 
 
 @app.put("/api/settings")
 def api_update_settings(payload: SettingsUpdate, db: Session = Depends(get_db)):
     apply_all = payload.values.get("apply_daily_limit_to_all", "false").lower() == "true"
-    for k, v in payload.values.items():
-        if k == "apply_daily_limit_to_all":
-            continue
+    for k, v in _validated_settings(db, payload).items():
         set_setting(db, k, v)
     if apply_all and "default_daily_limit" in payload.values:
         try:
@@ -312,7 +388,7 @@ def api_update_settings(payload: SettingsUpdate, db: Session = Depends(get_db)):
             db.commit()
         except Exception:
             pass
-    return {"ok": True, "settings": get_all_settings(db)}
+    return {"ok": True, "settings": get_public_settings(db)}
 
 
 @app.post("/api/scheduler/tick")
@@ -328,7 +404,12 @@ def api_manual_tick(db: Session = Depends(get_db)):
 @app.get("/api/accounts")
 def list_accounts(db: Session = Depends(get_db)):
     reset_daily_counters_if_needed(db)
-    accs = db.query(EmailAccount).order_by(EmailAccount.id.asc()).all()
+    accs = (
+        db.query(EmailAccount)
+        .filter(EmailAccount.is_deleted == False)  # noqa: E712
+        .order_by(EmailAccount.id.asc())
+        .all()
+    )
     return [
         {
             "id": a.id,
@@ -361,7 +442,10 @@ def google_oauth_start(daily_limit: int = 20, db: Session = Depends(get_db)):
             include_granted_scopes="true",
             prompt="consent select_account",
         )
-        _oauth_states[state_token] = {"daily_limit": daily_limit}
+        now_ts = time.time()
+        for old in [k for k, v in _oauth_states.items() if now_ts - v["created"] > OAUTH_STATE_TTL_SECONDS]:
+            _oauth_states.pop(old, None)
+        _oauth_states[state_token] = {"daily_limit": daily_limit, "created": now_ts}
         return {"auth_url": auth_url}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -375,7 +459,10 @@ def google_oauth_callback(request: Request, db: Session = Depends(get_db)):
     if err or not code:
         return RedirectResponse(url=f"/?oauth_error={err or 'missing_code'}#accounts")
 
-    meta = _oauth_states.pop(state_token, {"daily_limit": 20})
+    meta = _oauth_states.pop(state_token, None)
+    if meta is None or time.time() - meta["created"] > OAUTH_STATE_TTL_SECONDS:
+        # Not started from this panel (or too old): never attach that mailbox as a sender
+        return RedirectResponse(url="/?oauth_error=gecersiz_veya_suresi_dolmus_istek#accounts")
     try:
         flow = build_google_oauth_flow(db, state=state_token)
         flow.fetch_token(code=code)
@@ -396,6 +483,8 @@ def google_oauth_callback(request: Request, db: Session = Depends(get_db)):
             acc.encrypted_oauth_json = encrypt_secret(creds.to_json())
             acc.is_active = True
             acc.status_message = "Gmail OAuth2 bağlı"
+            release_account(acc.id)
+            _restore_deleted_account(db, acc)
         else:
             acc = EmailAccount(
                 email=email_addr,
@@ -433,6 +522,8 @@ def add_smtp_account(payload: SmtpAccountCreate, db: Session = Depends(get_db)):
         acc.encrypted_password = encrypt_secret(payload.password)
         acc.is_active = True
         acc.status_message = "SMTP/IMAP bağlı"
+        release_account(acc.id)  # credentials changed: try again right away
+        _restore_deleted_account(db, acc)
     else:
         acc = EmailAccount(
             email=email_addr,
@@ -458,7 +549,7 @@ def add_smtp_account(payload: SmtpAccountCreate, db: Session = Depends(get_db)):
 @app.patch("/api/accounts/{account_id}")
 def update_account(account_id: int, payload: AccountUpdate, db: Session = Depends(get_db)):
     acc = db.query(EmailAccount).filter(EmailAccount.id == account_id).first()
-    if not acc:
+    if not acc or acc.is_deleted:
         raise HTTPException(status_code=404, detail="Hesap bulunamadı.")
     if payload.display_name is not None:
         acc.display_name = payload.display_name
@@ -528,20 +619,100 @@ def run_seed_test(payload: SeedTestRequest, db: Session = Depends(get_db)):
     return {"ok": True, "sent": sent_cnt, "failed": failed_cnt, "results": results}
 
 
+ACCOUNT_REMOVED_NOTE = "[HESAP SİLİNDİ]"
+
+
+def _account_removal_impact(db: Session, acc: EmailAccount) -> dict[str, int]:
+    return {
+        "followups_stopped": db.query(OutreachCampaign)
+        .filter(
+            OutreachCampaign.account_id == acc.id,
+            OutreachCampaign.sequence_status == "active",
+            OutreachCampaign.day1_sent_at.isnot(None),
+        )
+        .count(),
+        "day1_moved": db.query(DraftMessage)
+        .filter(DraftMessage.account_id == acc.id, DraftMessage.step_day == 1, DraftMessage.status == "draft")
+        .count(),
+        "messages_kept": db.query(InboxMessage).filter(InboxMessage.account_id == acc.id).count(),
+    }
+
+
+@app.get("/api/accounts/{account_id}/delete-impact")
+def account_delete_impact(account_id: int, db: Session = Depends(get_db)):
+    acc = db.query(EmailAccount).filter(EmailAccount.id == account_id).first()
+    if not acc or acc.is_deleted:
+        raise HTTPException(status_code=404, detail="Hesap bulunamadı.")
+    return _account_removal_impact(db, acc)
+
+
 @app.delete("/api/accounts/{account_id}")
 def delete_account(account_id: int, db: Session = Depends(get_db)):
+    """
+    Removes a sender account. Its mails and tracking history stay: the row is hidden and its credentials are
+    wiped. Queued Day 1 drafts move to other accounts; follow-ups stop (they must come from the same address).
+    """
     acc = db.query(EmailAccount).filter(EmailAccount.id == account_id).first()
-    if not acc:
+    if not acc or acc.is_deleted:
         raise HTTPException(status_code=404, detail="Hesap bulunamadı.")
-    db.delete(acc)
+    if db.query(DraftMessage.id).filter(DraftMessage.account_id == acc.id, DraftMessage.status == "sending").first():
+        raise HTTPException(status_code=409, detail="Bu hesaptan şu anda e-posta gönderiliyor; birazdan tekrar deneyin.")
+    impact = _account_removal_impact(db, acc)
+
+    unsent = DraftMessage.status.in_(("draft", "failed"))
+    db.query(DraftMessage).filter(DraftMessage.account_id == acc.id, DraftMessage.step_day == 1, unsent).update(
+        {"account_id": None}, synchronize_session=False
+    )
+    db.query(DraftMessage).filter(DraftMessage.account_id == acc.id, DraftMessage.step_day > 1, unsent).update(
+        {"status": "cancelled", "error_message": "Gönderen hesap silindi"}, synchronize_session=False
+    )
+    for c in db.query(OutreachCampaign).filter(OutreachCampaign.account_id == acc.id).all():
+        if c.day1_sent_at is None:
+            c.account_id = None
+        elif c.sequence_status == "active":
+            c.sequence_status = "paused"
+            c.next_step_at = None
+            c.notes = (c.notes + "\n" if c.notes else "") + f"{ACCOUNT_REMOVED_NOTE} {acc.email}"
+    db.flush()
+
+    has_history = bool(
+        impact["messages_kept"]
+        or db.query(DraftMessage.id).filter(DraftMessage.account_id == acc.id).first()
+        or db.query(OutreachCampaign.id).filter(OutreachCampaign.account_id == acc.id).first()
+    )
+    if has_history:
+        acc.is_active = False
+        acc.is_deleted = True
+        acc.encrypted_password = ""
+        acc.encrypted_oauth_json = ""
+        acc.status_message = "Silindi"
+    else:
+        db.delete(acc)
     db.commit()
-    return {"ok": True}
+    return {"ok": True, "history_kept": has_history, **impact}
+
+
+def _restore_deleted_account(db: Session, acc: EmailAccount) -> None:
+    """The same address was connected again: show it and continue the follow-ups its removal had stopped."""
+    if not acc.is_deleted:
+        return
+    acc.is_deleted = False
+    paused = (
+        db.query(OutreachCampaign)
+        .filter(OutreachCampaign.account_id == acc.id, OutreachCampaign.sequence_status == "paused")
+        .all()
+    )
+    for c in paused:
+        if ACCOUNT_REMOVED_NOTE in (c.notes or ""):
+            c.notes = c.notes.replace(ACCOUNT_REMOVED_NOTE, "[HESAP YENİDEN BAĞLANDI]")
+            c.sequence_status = "active"
+            schedule_next_step(db, c)
 
 
 @app.post("/api/accounts/{account_id}/sync")
 def sync_one_account(account_id: int, db: Session = Depends(get_db)):
     acc = db.query(EmailAccount).filter(EmailAccount.id == account_id).first()
-    if not acc:
+    if not acc or acc.is_deleted:
         raise HTTPException(status_code=404, detail="Hesap bulunamadı.")
     return sync_account_inbox(acc, db)
 
@@ -683,7 +854,9 @@ def update_tracking(campaign_id: int, payload: CampaignUpdate, db: Session = Dep
         raise HTTPException(status_code=404, detail="Takip kaydı bulunamadı.")
     if payload.channel is not None:
         c.channel = payload.channel
+    notice = ""
     if payload.stage is not None:
+        previous_stage = c.stage
         c.stage = payload.stage
         if payload.stage in ("cevap_geldi", "cevap_verildi", "gorusme", "deneme", "odeme"):
             c.sequence_status = "replied"
@@ -707,6 +880,8 @@ def update_tracking(campaign_id: int, payload: CampaignUpdate, db: Session = Dep
                     {"mv_status": "invalid", "mv_subresult": "Bounce (Teslim Edilemedi)"},
                     synchronize_session=False,
                 )
+        elif payload.stage in ("yazildi", "mail_gonderildi") and c.channel == "Email":
+            notice = _resume_after_stage_change(db, c, previous_stage)
     if payload.next_step_at is not None:
         if payload.next_step_at == "":
             c.next_step_at = None
@@ -720,7 +895,30 @@ def update_tracking(campaign_id: int, payload: CampaignUpdate, db: Session = Dep
     if payload.account_id is not None:
         c.account_id = payload.account_id
     db.commit()
-    return {"ok": True}
+    return {"ok": True, "notice": notice}
+
+
+def _resume_after_stage_change(db: Session, c: OutreachCampaign, previous_stage: str) -> str:
+    """Stage set back to a sending stage: restart the sequence if it had been stopped by the stage."""
+    if c.sequence_status == "unsubscribed":
+        return "Bu kişi abonelikten çıktığı için takip e-postaları yeniden başlatılmadı."
+    if c.sequence_status not in ("replied", "archived", "bounced"):
+        return ""
+    has_reply = (
+        db.query(InboxMessage.id)
+        .filter(InboxMessage.campaign_id == c.id, InboxMessage.is_campaign_reply == True)  # noqa: E712
+        .first()
+    )
+    if has_reply:
+        c.sequence_status = "replied"
+        return "Bu kişi daha önce yanıt verdiği için otomatik takipler yeniden başlatılmadı."
+    sender = db.query(EmailAccount).filter(EmailAccount.id == c.account_id).first() if c.account_id else None
+    if c.day1_sent_at and sender and sender.is_deleted:
+        return f"Gönderen hesap ({sender.email}) silindiği için takipler yeniden başlatılmadı; önce hesabı yeniden bağlayın."
+    reactivate_sequence(db, c)
+    if previous_stage == "bounce":
+        return "Takip yeniden başladı. Adres hâlâ 'geçersiz' işaretli; doğruluğundan emin olun."
+    return "Takip e-postaları yeniden başlatıldı." if c.sequence_status == "active" else ""
 
 
 @app.delete("/api/tracking/{campaign_id}")
@@ -728,13 +926,12 @@ def delete_tracking(campaign_id: int, db: Session = Depends(get_db)):
     c = db.query(OutreachCampaign).filter(OutreachCampaign.id == campaign_id).first()
     if not c:
         raise HTTPException(status_code=404, detail="Takip kaydı bulunamadı.")
-    if c.lead_id:
-        lead = db.query(Lead).filter(Lead.id == c.lead_id).first()
-        if lead:
-            lead.is_enrolled = False
-    db.delete(c)
+    res = _remove_from_sequence(db, [c])
+    if res["busy"]:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Bu kişiye şu anda e-posta gönderiliyor; birazdan tekrar deneyin.")
     db.commit()
-    return {"ok": True}
+    return {"ok": True, **res}
 
 
 # ---------------------------------------------------------------------------
@@ -778,6 +975,7 @@ def _draft_row(d: DraftMessage, c: OutreachCampaign | None, acc_map: dict[int, s
         "sent_at": _iso_utc(d.sent_at),
         "updated_at": _iso_utc(d.updated_at),
         "error_message": d.error_message,
+        "uncertain": (d.error_message or "").startswith(UNCERTAIN_PREFIX),
         "ai_personalized": d.ai_personalized,
         "ab_test_id": d.ab_test_id,
         "ab_variant": d.ab_variant or "",
@@ -793,7 +991,9 @@ def list_drafts(
     db: Session = Depends(get_db),
 ):
     q = db.query(DraftMessage)
-    if status != "all":
+    if status == "cancelled":
+        q = q.filter(DraftMessage.status.in_(("cancelled", "skipped")))
+    elif status != "all":
         q = q.filter(DraftMessage.status == status)
     if step.strip().isdigit():
         q = q.filter(DraftMessage.step_day == int(step.strip()))
@@ -890,6 +1090,16 @@ def drafts_digest(date_str: str = Query("", alias="date"), days: int = Query(1),
     ]
     if full_accounts:
         reasons.append(f"Günlük toplam limiti dolan hesap: {', '.join(full_accounts)}.")
+    on_hold = [a for a in st["per_account"] if a["hold_minutes"]]
+    if on_hold:
+        reasons.append(
+            "Bağlantı veya giriş hatası nedeniyle bekletilen hesap: "
+            + ", ".join(f"{a['email']} ({a['hold_minutes']} dk)" for a in on_hold)
+            + "."
+        )
+    failed_open = db.query(DraftMessage).filter(DraftMessage.status == "failed").count()
+    if failed_open:
+        reasons.append(f"{failed_open} hatalı taslak karar bekliyor: 'Hatalılar' listesinden tekrar deneyin veya silin.")
     not_due = sum(pend_by_step.values()) - sum(due_by_step.values())
     if not_due and next_due:
         reasons.append(f"{not_due} taslağın vadesi henüz gelmedi (ilki {_iso_utc(next_due)}).")
@@ -917,15 +1127,23 @@ def drafts_digest(date_str: str = Query("", alias="date"), days: int = Query(1),
     return out
 
 
+def _norm_text(value: str | None) -> str:
+    return (value or "").replace("\r\n", "\n").strip()
+
+
 @app.patch("/api/drafts/{draft_id}")
 def update_draft(draft_id: int, payload: DraftUpdate, db: Session = Depends(get_db)):
     d = db.query(DraftMessage).filter(DraftMessage.id == draft_id).first()
     if not d:
         raise HTTPException(status_code=404, detail="Taslak bulunamadı.")
-    if payload.subject is not None:
-        d.subject = payload.subject
-    if payload.body is not None:
-        d.body = payload.body
+    if d.status != "draft":
+        raise HTTPException(status_code=409, detail="Bu taslak artık düzenlenemez (gönderilmiş, gönderiliyor veya iptal edilmiş).")
+    for field in ("subject", "body"):
+        new = getattr(payload, field)
+        # The panel saves the whole card (also right before "Gönder"); only a real change counts as an edit
+        if new is not None and _norm_text(new) != _norm_text(getattr(d, field)):
+            setattr(d, field, new)
+            d.is_edited = True
     if payload.account_id is not None:
         d.account_id = payload.account_id
         c = db.query(OutreachCampaign).filter(OutreachCampaign.id == d.campaign_id).first()
@@ -941,6 +1159,20 @@ def api_send_draft(draft_id: int, db: Session = Depends(get_db)):
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=res.get("error", "Gönderim başarısız."))
     return res
+
+
+@app.post("/api/drafts/{draft_id}/retry")
+def api_retry_draft(draft_id: int, db: Session = Depends(get_db)):
+    """Puts a failed draft back into the queue."""
+    changed = (
+        db.query(DraftMessage)
+        .filter(DraftMessage.id == draft_id, DraftMessage.status == "failed")
+        .update({"status": "draft", "error_message": ""}, synchronize_session=False)
+    )
+    db.commit()
+    if not changed:
+        raise HTTPException(status_code=409, detail="Yalnızca hatalı taslaklar tekrar denenebilir.")
+    return {"ok": True}
 
 
 @app.post("/api/drafts/send-bulk")
@@ -963,43 +1195,124 @@ def api_send_bulk_cancel():
     return cancel_bulk_send_job()
 
 
+def _remove_from_sequence(db: Session, campaigns: list[OutreachCampaign]) -> dict[str, int]:
+    """
+    Take people out of the sequence (caller commits).
+    - Never mailed: the record is deleted and the lead returns to "Hazır".
+    - Already mailed: the record is archived, so the person cannot be enrolled and mailed again by mistake
+      and reports / daily quotas keep the send.
+    - A mail is being sent right now: left alone ("busy").
+    """
+    res = {"removed": 0, "archived": 0, "busy": 0}
+    ids = [c.id for c in campaigns]
+    if not ids:
+        return res
+
+    def having(status: str) -> set[int]:
+        rows = db.query(DraftMessage.campaign_id).filter(DraftMessage.campaign_id.in_(ids), DraftMessage.status == status)
+        return {cid for (cid,) in rows}
+
+    # Cancel first: this takes the write lock, so no draft can be claimed for sending between check and delete
+    db.query(DraftMessage).filter(
+        DraftMessage.campaign_id.in_(ids), DraftMessage.status.in_(("draft", "failed"))
+    ).update({"status": "cancelled", "error_message": "Kişi sekanstan çıkarıldı"}, synchronize_session=False)
+    sending, sent = having("sending"), having("sent")
+    for c in campaigns:
+        if c.id in sending:
+            res["busy"] += 1
+        elif c.day1_sent_at is not None or c.id in sent:
+            c.stage = "arsivlendi"
+            if c.sequence_status in ("active", "paused"):
+                c.sequence_status = "archived"
+            c.next_step_at = None
+            res["archived"] += 1
+        else:
+            if c.lead_id is not None:
+                db.query(Lead).filter(Lead.id == c.lead_id).update({"is_enrolled": False}, synchronize_session=False)
+            db.query(InboxMessage).filter(InboxMessage.campaign_id == c.id).update(
+                {"campaign_id": None}, synchronize_session=False
+            )
+            db.delete(c)
+            res["removed"] += 1
+    db.flush()
+    return res
+
+
+def _discard_drafts(db: Session, drafts: list[DraftMessage], *, clean_campaign: bool) -> dict[str, int]:
+    """
+    Delete unsent drafts (caller commits). Every change is conditional on the status we saw, so a draft that
+    auto-send claims at the same moment is left alone.
+    - Day 1 draft of someone never mailed: the person leaves the sequence (nothing would ever be sent).
+    - Follow-up draft: only that step is skipped, the later steps continue.
+    """
+    res = {"deleted": 0, "skipped_steps": 0, "busy": 0}
+    touched: set[int] = set()
+    day1_campaigns: set[int] = set()
+    for d in drafts:
+        did, step, status = d.id, d.step_day, d.status
+        if status in ("sent", "sending"):
+            res["busy"] += 1
+            continue
+        camp = db.query(OutreachCampaign).filter(OutreachCampaign.id == d.campaign_id).first()
+        row = db.query(DraftMessage).filter(DraftMessage.id == did, DraftMessage.status == status)
+        skip_step = bool(
+            not clean_campaign and step > 1 and status in ("draft", "failed") and camp and camp.sequence_status == "active"
+        )
+        if skip_step:
+            n = row.update(
+                {"status": "skipped", "error_message": "Bu adım kullanıcı tarafından atlandı"}, synchronize_session=False
+            )
+        else:
+            n = row.delete(synchronize_session=False)
+        if not n:
+            res["busy"] += 1
+            continue
+        res["deleted"] += 1
+        if camp:
+            touched.add(camp.id)
+            if step == 1:
+                day1_campaigns.add(camp.id)
+            if skip_step and camp.current_step_day < step:
+                camp.current_step_day = step
+                schedule_next_step(db, camp)
+                res["skipped_steps"] += 1
+    db.flush()
+    db.expire_all()
+
+    targets = []
+    if clean_campaign and touched:
+        targets = db.query(OutreachCampaign).filter(OutreachCampaign.id.in_(touched)).all()
+    elif day1_campaigns:
+        rows = db.query(DraftMessage.campaign_id).filter(DraftMessage.campaign_id.in_(day1_campaigns))
+        has_draft = {cid for (cid,) in rows}
+        targets = (
+            db.query(OutreachCampaign)
+            .filter(
+                OutreachCampaign.id.in_(day1_campaigns - has_draft),
+                OutreachCampaign.stage == "yazildi",
+                OutreachCampaign.day1_sent_at.is_(None),
+            )
+            .all()
+        )
+    cleaned = _remove_from_sequence(db, targets)
+    res["busy"] += cleaned["busy"]
+    res["campaigns_cleaned"] = cleaned["removed"]
+    res["campaigns_archived"] = cleaned["archived"]
+    return res
+
+
 @app.post("/api/drafts/delete-bulk")
 def api_delete_bulk_drafts(payload: BulkSendRequest, db: Session = Depends(get_db)):
-    if not payload.draft_ids:
-        return {"ok": True, "deleted": 0, "campaigns_cleaned": 0}
-    target_drafts = (
-        db.query(DraftMessage)
-        .filter(DraftMessage.id.in_(payload.draft_ids), DraftMessage.status != "sent")
-        .all()
-    )
-    if not target_drafts:
-        return {"ok": True, "deleted": 0, "campaigns_cleaned": 0}
-
-    campaign_ids = {d.campaign_id for d in target_drafts if d.campaign_id is not None}
-    draft_ids_to_delete = [d.id for d in target_drafts]
-    deleted = (
-        db.query(DraftMessage)
-        .filter(DraftMessage.id.in_(draft_ids_to_delete))
-        .delete(synchronize_session=False)
-    )
-
-    campaigns_cleaned = 0
-    if payload.clean_campaign and campaign_ids:
-        campaigns = db.query(OutreachCampaign).filter(OutreachCampaign.id.in_(campaign_ids)).all()
-        lead_ids = [c.lead_id for c in campaigns if c.lead_id is not None]
-        if lead_ids:
-            db.query(Lead).filter(Lead.id.in_(lead_ids)).update(
-                {"is_enrolled": False}, synchronize_session=False
-            )
-        db.query(InboxMessage).filter(InboxMessage.campaign_id.in_(campaign_ids)).update(
-            {"campaign_id": None}, synchronize_session=False
+    drafts = []
+    if payload.draft_ids:
+        drafts = (
+            db.query(DraftMessage)
+            .filter(DraftMessage.id.in_(payload.draft_ids), DraftMessage.status != "sent")
+            .all()
         )
-        for camp in campaigns:
-            db.delete(camp)
-            campaigns_cleaned += 1
-
+    res = _discard_drafts(db, drafts, clean_campaign=payload.clean_campaign)
     db.commit()
-    return {"ok": True, "deleted": deleted, "campaigns_cleaned": campaigns_cleaned}
+    return {"ok": True, **res}
 
 
 @app.post("/api/drafts/{draft_id}/ai-personalize")
@@ -1007,6 +1320,8 @@ def api_ai_personalize(draft_id: int, db: Session = Depends(get_db)):
     d = db.query(DraftMessage).filter(DraftMessage.id == draft_id).first()
     if not d:
         raise HTTPException(status_code=404, detail="Taslak bulunamadı.")
+    if d.status != "draft":
+        raise HTTPException(status_code=409, detail="Yalnızca bekleyen taslaklar kişiselleştirilebilir.")
     c = db.query(OutreachCampaign).filter(OutreachCampaign.id == d.campaign_id).first()
     lead = db.query(Lead).filter(Lead.id == c.lead_id).first() if (c and c.lead_id) else None
     try:
@@ -1020,11 +1335,16 @@ def api_ai_personalize(draft_id: int, db: Session = Depends(get_db)):
             city=(lead.city if lead else ""),
             notes=(lead.notes if lead else (c.notes if c else "")),
         )
-        d.subject = res["subject"]
-        d.body = res["body"]
-        d.ai_personalized = True
+        # Gemini takes a while: the draft may have been sent meanwhile
+        changed = (
+            db.query(DraftMessage)
+            .filter(DraftMessage.id == draft_id, DraftMessage.status == "draft")
+            .update({"subject": res["subject"], "body": res["body"], "ai_personalized": True}, synchronize_session=False)
+        )
         db.commit()
-        return {"ok": True, "subject": d.subject, "body": d.body}
+        if not changed:
+            raise ValueError("Taslak bu sırada gönderildi veya iptal edildi.")
+        return {"ok": True, "subject": res["subject"], "body": res["body"]}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -1034,9 +1354,12 @@ def delete_draft(draft_id: int, db: Session = Depends(get_db)):
     d = db.query(DraftMessage).filter(DraftMessage.id == draft_id).first()
     if not d:
         raise HTTPException(status_code=404, detail="Taslak bulunamadı.")
-    db.delete(d)
+    res = _discard_drafts(db, [d], clean_campaign=False)
+    if not res["deleted"]:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Bu taslak gönderildi veya şu anda gönderiliyor; silinemez.")
     db.commit()
-    return {"ok": True}
+    return {"ok": True, **res}
 
 
 @app.post("/api/drafts/generate-due")
@@ -1530,7 +1853,7 @@ def api_reports_overview(db: Session = Depends(get_db)):
     sent_drafts = db.query(DraftMessage).filter(DraftMessage.status == "sent").all()
     pending_drafts = db.query(DraftMessage).filter(DraftMessage.status == "draft").count()
     campaigns = db.query(OutreachCampaign).all()
-    accounts = db.query(EmailAccount).order_by(EmailAccount.id.asc()).all()
+    accounts = [a for a in db.query(EmailAccount).order_by(EmailAccount.id.asc()).all() if not a.is_deleted]
     leads = db.query(Lead).all()
     cached_verified_total = db.query(VerifiedEmailCache).count()
 
@@ -1791,6 +2114,7 @@ def _compute_ab_test_stats(db: Session, test: AbTest) -> dict[str, Any]:
         "sector_key": test.sector_key,
         "target_total_sends": test.target_total_sends,
         "total_sent": total_sent,
+        "text_locked": _ab_text_locked(db, test.id),
         "status": test.status,
         "subject_a": test.subject_a,
         "body_a": test.body_a,
@@ -1829,21 +2153,72 @@ def api_create_ab_test(payload: AbTestCreate, db: Session = Depends(get_db)):
     return _compute_ab_test_stats(db, t)
 
 
+def _ab_text_locked(db: Session, test_id: int) -> bool:
+    """Once a variant has been mailed, changing its text would credit old results to the new text."""
+    return (
+        db.query(DraftMessage.id)
+        .filter(DraftMessage.ab_test_id == test_id, DraftMessage.status.in_(("sent", "sending")))
+        .first()
+        is not None
+    )
+
+
 @app.patch("/api/ab-tests/{test_id}")
 def api_patch_ab_test(test_id: int, payload: AbTestPatch, db: Session = Depends(get_db)):
     t = db.query(AbTest).filter(AbTest.id == test_id).first()
     if not t:
         raise HTTPException(status_code=404, detail="A/B testi bulunamadı.")
+    if payload.status is not None and payload.status not in ("active", "paused", "completed"):
+        raise HTTPException(status_code=400, detail="Geçersiz test durumu.")
+    texts = {}
+    for field in ("subject_a", "body_a", "subject_b", "body_b"):
+        new = (getattr(payload, field) or "").strip()
+        if new and _norm_text(new) != _norm_text(getattr(t, field)):
+            texts[field] = new
+    if texts and _ab_text_locked(db, test_id):
+        raise HTTPException(
+            status_code=409,
+            detail="Bu testten e-posta gönderildiği için metinler değiştirilemez; sonuçlar karışır. Testi kopyalayıp yeni test başlatın.",
+        )
     if payload.status is not None:
         if payload.status == "active":
             db.query(AbTest).filter(AbTest.id != test_id, AbTest.status == "active").update(
                 {"status": "paused"}, synchronize_session=False
             )
         t.status = payload.status
+    if payload.name is not None and payload.name.strip():
+        t.name = payload.name.strip()
+    if payload.sector_key is not None and payload.sector_key.strip():
+        t.sector_key = payload.sector_key.strip()
     if payload.target_total_sends is not None:
+        old_target = t.target_total_sends
         t.target_total_sends = max(2, min(5000, int(payload.target_total_sends)))
+        if (
+            payload.status is None
+            and t.status == "completed"
+            and t.target_total_sends > old_target
+            and t.target_total_sends > ab_sent_count(db, test_id)
+        ):
+            # Raising the target of a finished test continues it
+            db.query(AbTest).filter(AbTest.id != test_id, AbTest.status == "active").update(
+                {"status": "paused"}, synchronize_session=False
+            )
+            t.status = "active"
+    if t.status != "completed":
+        t.completed_at = None
+    for field, value in texts.items():
+        setattr(t, field, value)
+    synced = {"updated": 0, "protected": 0}
+    if payload.sync_queued_drafts:
+        synced = sync_ab_test_queued_drafts(db, t)
+    if payload.dry_run:
+        db.rollback()
+        return {"dry_run": True, "synced_drafts": synced["updated"], "protected_drafts": synced["protected"]}
     db.commit()
-    return _compute_ab_test_stats(db, t)
+    res = _compute_ab_test_stats(db, t)
+    res["synced_drafts"] = synced["updated"]
+    res["protected_drafts"] = synced["protected"]
+    return res
 
 
 @app.delete("/api/ab-tests/{test_id}")
@@ -1851,6 +2226,11 @@ def api_delete_ab_test(test_id: int, db: Session = Depends(get_db)):
     t = db.query(AbTest).filter(AbTest.id == test_id).first()
     if not t:
         raise HTTPException(status_code=404, detail="A/B testi bulunamadı.")
+    # SQLite may give the next test the same id: leave no reference behind
+    for model in (DraftMessage, OutreachCampaign):
+        db.query(model).filter(model.ab_test_id == test_id).update(
+            {"ab_test_id": None, "ab_variant": ""}, synchronize_session=False
+        )
     db.delete(t)
     db.commit()
     return {"ok": True}
