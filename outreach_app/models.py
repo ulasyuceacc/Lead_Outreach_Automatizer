@@ -41,6 +41,8 @@ class EmailAccount(Base):
     display_name = Column(String(255), default="")
     provider = Column(String(40), nullable=False, default="gmail_oauth")  # gmail_oauth | smtp_imap
     is_active = Column(Boolean, default=True, nullable=False)
+    # Removed by the user: credentials wiped and hidden, but mail history keeps pointing here
+    is_deleted = Column(Boolean, default=False, nullable=False)
     daily_limit = Column(Integer, default=20, nullable=False)
     sent_today = Column(Integer, default=0, nullable=False)
     sent_today_date = Column(String(10), default="")  # YYYY-MM-DD (TR date)
@@ -205,13 +207,14 @@ class DraftMessage(Base):
     to_email = Column(String(255), nullable=False)
     subject = Column(String(500), nullable=False)
     body = Column(Text, nullable=False)
-    status = Column(String(30), default="draft", nullable=False, index=True)  # draft | sending | sent | failed | cancelled
+    status = Column(String(30), default="draft", nullable=False, index=True)  # draft | sending | sent | failed | cancelled | skipped
     scheduled_for = Column(DateTime(timezone=True), default=utcnow, index=True)
     sent_at = Column(DateTime(timezone=True), nullable=True)
     gmail_message_id = Column(String(255), default="")
     gmail_thread_id = Column(String(255), default="")
     error_message = Column(Text, default="")
     ai_personalized = Column(Boolean, default=False)
+    is_edited = Column(Boolean, default=False, nullable=False)  # text changed by hand: A/B sync must not overwrite it
     ab_test_id = Column(Integer, nullable=True, index=True)
     ab_variant = Column(String(4), default="")
     created_at = Column(DateTime(timezone=True), default=utcnow)

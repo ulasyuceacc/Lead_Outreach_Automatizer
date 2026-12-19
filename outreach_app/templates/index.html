@@ -595,10 +595,10 @@
     </div>
 
     <!-- A/B TESTİ (1. GÜN) -->
-    <div class="card">
+    <div class="card" id="ab-test-form-card">
       <div class="toolbar" style="justify-content:space-between;">
         <div>
-          <h3 style="margin:0;">1. Gün A/B Testi Oluştur (Eşit %50 / %50 Dengeli Rastgele Dağıtım)</h3>
+          <h3 style="margin:0;" id="ab-form-title">1. Gün A/B Testi Oluştur (Eşit %50 / %50 Dengeli Rastgele Dağıtım)</h3>
           <div class="muted">Test aktifken sekansa alınan 1. gün e-postaları A ve B varyantlarına eşit ve rastgele dağıtılır; hedef sayıya ulaşınca test otomatik tamamlanır.</div>
         </div>
         <button class="btn secondary sm" onclick="prefillAbFromCurrent()">Mevcut 1. Gün Şablonundan Doldur</button>
@@ -616,7 +616,17 @@
         <label class="muted">Toplam Gönderim (N):
           <input id="ab-target" type="number" min="2" max="5000" value="100" style="width:90px; margin-left:4px;" />
         </label>
-        <button class="btn green sm" onclick="createAbTest()">▶ A/B Testini Başlat</button>
+        <label id="ab-sync-wrap" class="muted" style="display:none; align-items:center; gap:5px; cursor:pointer;">
+          <input id="ab-sync-drafts" type="checkbox" />
+          Bekleyen 1. gün taslaklarını da güncelle
+        </label>
+        <button id="ab-submit-btn" class="btn green sm" onclick="submitAbTest()">▶ A/B Testini Başlat</button>
+        <button id="ab-cancel-edit-btn" class="btn secondary sm" style="display:none;" onclick="cancelEditAbTest()">İptal</button>
+      </div>
+      <div id="ab-lock-note" style="display:none; margin-bottom:10px; gap:10px; align-items:center; flex-wrap:wrap;">
+        <span class="badge amber">Metinler kilitli</span>
+        <span class="muted">Bu testten e-posta gönderildi. Metin değişirse eski sonuçlar yeni metne yazılır; ad, sektör ve hedef değiştirilebilir.</span>
+        <button class="btn secondary sm" onclick="copyAbTest(editingAbTestId)">Kopyala ve yeni test başlat</button>
       </div>
       <div class="grid-2">
         <div class="card" style="background:var(--panel-2); margin:0;">
@@ -685,6 +695,7 @@
             <input id="set-google-client-secret" type="password" placeholder="OAuth Client Secret (ör. GOCSPX-...)" />
             <div style="display:flex; gap:8px;">
               <button class="btn secondary sm" onclick="saveOAuthCreds()">OAuth Bilgilerini Kaydet</button>
+              <button class="btn secondary sm" id="clear-google-secret" style="display:none;" onclick="clearSecret('google_client_secret')">Secret'ı Temizle</button>
               <button class="btn sm" onclick="startGoogleOAuth()">+ Google Workspace Hesabı Bağla</button>
             </div>
           </div>
@@ -723,8 +734,8 @@
           </div>
           <label class="muted">Mesai Saatleri Başlangıç / Bitiş (TR)</label>
           <div style="display:flex; gap:8px; margin:6px 0 12px;">
-            <input id="set-bh-start" value="08:30" style="width:110px" />
-            <input id="set-bh-end" value="17:30" style="width:110px" />
+            <input id="set-bh-start" type="time" value="08:30" style="width:110px" />
+            <input id="set-bh-end" type="time" value="17:30" style="width:110px" />
             <label class="muted" style="display:flex; align-items:center; gap:5px;">
               <input type="checkbox" id="set-bh-enabled" checked /> Mesai saati koruması aktif
             </label>
@@ -760,6 +771,7 @@
       <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
         <input id="set-mv-key" type="password" placeholder="MillionVerifier API Key" style="min-width:300px;" />
         <button class="btn sm" onclick="saveMvKey()">API Anahtarını Kaydet</button>
+        <button class="btn secondary sm" id="clear-mv-key" style="display:none;" onclick="clearSecret('millionverifier_api_key')">Temizle</button>
         <button class="btn secondary sm" onclick="checkMvCredits()">Kalan Krediyi Sorgula</button>
         <span id="mv-credits-label" class="muted"></span>
       </div>
@@ -1153,10 +1165,10 @@
 
   async function patchTracking(id, body) {
     try {
-      await api(`/api/tracking/${id}`, {
+      const r = await api(`/api/tracking/${id}`, {
         method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
       });
-      toast("Takip kaydı güncellendi.");
+      toast(r.notice || "Takip kaydı güncellendi.");
       loadDashboard();
       loadTracking();
     } catch (e) { toast(e.message, true); }
@@ -1170,8 +1182,11 @@
   }
 
   async function deleteTracking(id) {
-    if (!confirm("Bu takip kaydını silmek istiyor musunuz?")) return;
-    await api(`/api/tracking/${id}`, { method: "DELETE" });
+    if (!confirm("Bu kişi takipten çıkarılsın mı? E-posta gitmişse kayıt silinmez, arşivlenir ve kişiye tekrar yazılmaz.")) return;
+    try {
+      const r = await api(`/api/tracking/${id}`, { method: "DELETE" });
+      toast(r.archived ? "Kişiye e-posta gittiği için kayıt arşivlendi." : "Takip kaydı silindi.");
+    } catch (e) { toast(e.message, true); }
     loadDashboard(); loadTracking();
   }
 
@@ -1386,7 +1401,8 @@
             <th style="width:22%;">Kişi — Şirket</th>
             <th style="width:20%;">Alıcı</th>
             <th style="width:16%;">Gönderen hesap</th>
-            <th>${status === "sent" ? "Konu" : "Hata"}</th>
+            <th>${status === "sent" ? "Konu" : (status === "failed" ? "Hata" : "Neden")}</th>
+            ${status === "failed" ? `<th style="width:160px;">İşlem</th>` : ""}
           </tr></thead>
           <tbody>${rows.map(d => `
             <tr class="sent-row" onclick="toggleSentBody(${d.id})">
@@ -1396,8 +1412,12 @@
               <td title="${escAttr(d.to_email)}">${esc(d.to_email)}</td>
               <td title="${escAttr(d.account_email)}">${esc(d.account_email)}</td>
               <td title="${escAttr(status === "sent" ? d.subject : d.error_message)}">${esc(status === "sent" ? d.subject : (d.error_message || d.subject))}</td>
+              ${status === "failed" ? `<td onclick="event.stopPropagation()">
+                <button class="btn secondary sm" onclick="retryDraft(${d.id}, ${d.uncertain ? "true" : "false"})">Tekrar Dene</button>
+                <button class="btn red sm" onclick="deleteDraft(${d.id})">Sil</button>
+              </td>` : ""}
             </tr>
-            <tr class="sent-body" id="sent-body-${d.id}" style="display:none;"><td colspan="6"><b>${esc(d.subject)}</b>\n\n${esc(d.body)}</td></tr>
+            <tr class="sent-body" id="sent-body-${d.id}" style="display:none;"><td colspan="${status === "failed" ? 7 : 6}">${status === "sent" || !d.error_message ? "" : `<span style="color:#fca5a5">${esc(d.error_message)}</span>\n\n`}<b>${esc(d.subject)}</b>\n\n${esc(d.body)}</td></tr>
           `).join("")}</tbody>
         </table>
       </div>`;
@@ -1410,18 +1430,71 @@
     if (tr) tr.style.display = tr.style.display === "none" ? "" : "none";
   }
 
+  // Returns false when the server refused (e.g. the draft was sent meanwhile)
   async function saveDraft(id) {
-    const accVal = document.getElementById("d-acc-" + id).value;
-    await api(`/api/drafts/${id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        subject: document.getElementById("d-subj-" + id).value,
-        body: document.getElementById("d-body-" + id).value,
-        account_id: accVal ? parseInt(accVal) : null,
-      }),
-    });
+    const acc = document.getElementById("d-acc-" + id);
+    const subj = document.getElementById("d-subj-" + id);
+    const body = document.getElementById("d-body-" + id);
+    try {
+      await api(`/api/drafts/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          subject: subj.value,
+          body: body.value,
+          account_id: acc.value ? parseInt(acc.value) : null,
+        }),
+      });
+    } catch (e) { toast(e.message, true); return false; }
+    markDraftSaved(id);
     toast("Taslak kaydedildi.");
+    return true;
+  }
+
+  // Saved text becomes the new "default", so the card no longer counts as being edited
+  function markDraftSaved(id) {
+    const acc = document.getElementById("d-acc-" + id);
+    Array.from(acc.options).forEach(o => { o.defaultSelected = o.value === acc.value; });
+    ["d-subj-", "d-body-"].forEach(p => {
+      const el = document.getElementById(p + id);
+      const v = el.value;
+      el.defaultValue = v;
+      el.value = v;
+    });
+  }
+
+  // True while the user has unsaved text, a focused field or ticked boxes in the draft list
+  function draftsInUse() {
+    const box = document.getElementById("drafts-list");
+    const el = document.activeElement;
+    if (el && box.contains(el) && el.matches("input, textarea, select")) return true;
+    if (box.querySelector(".draft-chk:checked")) return true;
+    return Array.from(box.querySelectorAll("input:not([type=checkbox]), textarea, select")).some(f => {
+      if (f.tagName !== "SELECT") return f.value !== f.defaultValue;
+      const saved = Array.from(f.options).findIndex(o => o.defaultSelected);
+      return f.selectedIndex !== Math.max(0, saved);
+    });
+  }
+
+  let _draftsStale = false;
+  // Background refresh: never throws away what the user is typing; catches up once they are done
+  function refreshDraftsInBackground() {
+    if (!document.getElementById("tab-drafts").classList.contains("active")) return;
+    if (draftsInUse()) { _draftsStale = true; loadDraftDigest(); return; }
+    _draftsStale = false;
+    loadDrafts();
+  }
+
+  async function retryDraft(id, uncertain) {
+    const msg = uncertain
+      ? "DİKKAT: Bu e-posta alıcıya gitmiş olabilir. Önce Giden kutusunu kontrol edin. Yine de tekrar gönderilsin mi (çift e-posta riski)?"
+      : "Taslak tekrar kuyruğa alınsın mı? Otomatik gönderim açıksa kendiliğinden gönderilir.";
+    if (!confirm(msg)) return;
+    try {
+      await api(`/api/drafts/${id}/retry`, { method: "POST" });
+      toast("Taslak tekrar kuyruğa alındı.");
+    } catch (e) { toast(e.message, true); }
+    loadDashboard(); loadDrafts();
   }
 
   async function aiPersonalize(id) {
@@ -1430,12 +1503,13 @@
       const r = await api(`/api/drafts/${id}/ai-personalize`, { method: "POST" });
       document.getElementById("d-subj-" + id).value = r.subject;
       document.getElementById("d-body-" + id).value = r.body;
+      markDraftSaved(id);
       toast("Taslak kişiselleştirildi!");
     } catch (e) { toast(e.message, true); }
   }
 
   async function sendOneDraft(id) {
-    await saveDraft(id);
+    if (!(await saveDraft(id))) return;
     try {
       const r = await api(`/api/drafts/${id}/send`, { method: "POST" });
       toast(`Gönderildi (${r.account})!`);
@@ -1491,7 +1565,9 @@
 
       if (_autoLastSent !== null && st.last_sent_at && st.last_sent_at !== _autoLastSent) {
         loadDashboard();
-        if (document.getElementById("tab-drafts").classList.contains("active")) loadDrafts();
+        refreshDraftsInBackground();
+      } else if (_draftsStale) {
+        refreshDraftsInBackground();
       }
       _autoLastSent = st.last_sent_at || "";
     } catch (e) {}
@@ -1499,6 +1575,7 @@
   setInterval(pollAutoSendStatus, 15000);
 
   let _bulkPollTimer = null;
+  let _bulkLastProcessed = null;
 
   async function pollBulkSendStatus() {
     try {
@@ -1519,8 +1596,11 @@
       document.getElementById("bulk-send-stats").textContent =
         `${st.last_sent_info || ""}${st.last_error ? " | Son uyarı: " + st.last_error : ""}`;
 
-      loadDashboard();
-      loadDrafts();
+      if (st.processed !== _bulkLastProcessed || !st.running) {
+        _bulkLastProcessed = st.processed;
+        loadDashboard();
+        refreshDraftsInBackground();
+      }
       if (st.running) {
         clearTimeout(_bulkPollTimer);
         _bulkPollTimer = setTimeout(pollBulkSendStatus, 2000);
@@ -1535,25 +1615,30 @@
     toast("Durdurma isteği gönderildi...");
   }
 
+  function discardSummary(r) {
+    const parts = [`${r.deleted} taslak silindi`];
+    if (r.skipped_steps) parts.push(`${r.skipped_steps} takip adımı atlandı, sonraki adımlar sürüyor`);
+    if (r.campaigns_cleaned) parts.push(`${r.campaigns_cleaned} kişi sekanstan çıkarıldı`);
+    if (r.campaigns_archived) parts.push(`${r.campaigns_archived} kişi arşivlendi`);
+    if (r.busy) parts.push(`${r.busy} kayıt gönderildiği için atlandı`);
+    return parts.join(" · ") + ".";
+  }
+
   async function deleteSelectedDrafts(cleanCampaign = false) {
     const ids = Array.from(document.querySelectorAll(".draft-chk:checked")).map(c => parseInt(c.value));
     if (!ids.length) return toast("Önce silinecek taslakları seçin.", true);
     const confirmMsg = cleanCampaign
-      ? `Seçili ${ids.length} adet taslak silinsin, kampanya kayıtları temizlensin ve ilgili lead'ler sekanstan çıkarılıp tekrar "Hazır" durumuna alınsın mı?`
-      : `Seçili ${ids.length} adet gönderilmemiş taslak silinsin (discard) mi?`;
+      ? `Seçili ${ids.length} adet taslak silinsin ve kişiler sekanstan çıkarılsın mı? Hiç e-posta gitmemiş kişiler tekrar "Hazır" olur; e-posta gitmiş kişiler arşivlenir.`
+      : `Seçili ${ids.length} adet gönderilmemiş taslak silinsin (discard) mi? Hiç e-posta gitmemiş kişilerin 1. gün taslağı silinirse kişi sekanstan da çıkar ve tekrar "Hazır" durumuna döner. Takip taslağı silinirse yalnızca o adım atlanır.`;
     if (!confirm(confirmMsg)) return;
     const r = await api("/api/drafts/delete-bulk", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ draft_ids: ids, clean_campaign: cleanCampaign }),
     });
-    if (cleanCampaign) {
-      toast(`${r.deleted} taslak silindi, ${r.campaigns_cleaned || 0} kampanya kaydı temizlendi.`);
-      loadDashboard(); loadDrafts(); loadTracking(); loadLeads();
-    } else {
-      toast(`${r.deleted} taslak silindi.`);
-      loadDashboard(); loadDrafts();
-    }
+    toast(discardSummary(r));
+    loadDashboard(); loadDrafts();
+    if (cleanCampaign) { loadTracking(); loadLeads(); }
   }
 
   async function sendSelectedDrafts() {
@@ -1563,12 +1648,16 @@
     const r = await api("/api/drafts/send-bulk", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ draft_ids: ids }),
     });
+    document.querySelectorAll(".draft-chk:checked").forEach(c => { c.checked = false; });
+    _bulkLastProcessed = null;
     if (r.already_running) toast("Devam eden bir aralıklı gönderim var; ilerleme çubuğundan takip edebilirsiniz.");
     pollBulkSendStatus();
   }
 
   async function deleteDraft(id) {
-    await api(`/api/drafts/${id}`, { method: "DELETE" });
+    try {
+      toast(discardSummary(await api(`/api/drafts/${id}`, { method: "DELETE" })));
+    } catch (e) { toast(e.message, true); }
     loadDashboard(); loadDrafts();
   }
 
@@ -2055,8 +2144,12 @@
     toast("Mevcut 1. Gün şablonu A ve B alanlarına kopyalandı; B'de test etmek istediğiniz değişikliği yapabilirsiniz.");
   }
 
+  let editingAbTestId = null;
+  let cachedAbTests = [];
+
   async function loadAbTests() {
     const tests = await api("/api/ab-tests");
+    cachedAbTests = tests || [];
     const tb = document.getElementById("ab-tests-tbody");
     if (!tb) return;
     if (!tests.length) {
@@ -2075,6 +2168,8 @@
           <td>${b.sent} gönd. / ${b.replied} cevap (%${b.reply_rate_pct})</td>
           <td>${stBadge}</td>
           <td>
+            <button class="btn secondary sm" onclick="editAbTest(${t.id})">Düzenle</button>
+            <button class="btn secondary sm" onclick="copyAbTest(${t.id})">Kopyala</button>
             ${t.status === "active"
               ? `<button class="btn secondary sm" onclick="patchAbTest(${t.id}, 'paused')">Duraklat</button>`
               : (t.status === "paused" ? `<button class="btn green sm" onclick="patchAbTest(${t.id}, 'active')">Devam Et</button>` : "")}
@@ -2084,7 +2179,68 @@
     }).join("");
   }
 
-  async function createAbTest() {
+  function editAbTest(id) {
+    const t = cachedAbTests.find(x => x.id === id);
+    if (!t) return;
+    editingAbTestId = id;
+    document.getElementById("ab-name").value = t.name || "";
+    document.getElementById("ab-sector").value = t.sector_key || "all";
+    document.getElementById("ab-target").value = t.target_total_sends || 100;
+    document.getElementById("ab-subj-a").value = t.subject_a || "";
+    document.getElementById("ab-body-a").value = t.body_a || "";
+    document.getElementById("ab-subj-b").value = t.subject_b || "";
+    document.getElementById("ab-body-b").value = t.body_b || "";
+    document.getElementById("ab-form-title").textContent = `A/B Testini Düzenle: ${t.name}`;
+    document.getElementById("ab-submit-btn").textContent = "💾 Değişiklikleri Kaydet";
+    document.getElementById("ab-cancel-edit-btn").style.display = "inline-flex";
+    document.getElementById("ab-sync-wrap").style.display = "inline-flex";
+    document.getElementById("ab-sync-drafts").checked = false;
+    setAbTextLock(!!t.text_locked);
+    document.getElementById("ab-test-form-card").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  function setAbTextLock(locked) {
+    ["ab-subj-a", "ab-body-a", "ab-subj-b", "ab-body-b"].forEach(id => {
+      const el = document.getElementById(id);
+      el.readOnly = locked;
+      el.style.opacity = locked ? ".6" : "";
+    });
+    document.getElementById("ab-lock-note").style.display = locked ? "flex" : "none";
+  }
+
+  // Same texts in a new, unsaved test form; results of the old test stay untouched
+  function copyAbTest(id) {
+    const t = cachedAbTests.find(x => x.id === id);
+    if (!t) return;
+    cancelEditAbTest();
+    document.getElementById("ab-name").value = `${t.name} (kopya)`;
+    document.getElementById("ab-sector").value = t.sector_key || "all";
+    document.getElementById("ab-target").value = t.target_total_sends || 100;
+    document.getElementById("ab-subj-a").value = t.subject_a || "";
+    document.getElementById("ab-body-a").value = t.body_a || "";
+    document.getElementById("ab-subj-b").value = t.subject_b || "";
+    document.getElementById("ab-body-b").value = t.body_b || "";
+    document.getElementById("ab-test-form-card").scrollIntoView({ behavior: "smooth", block: "start" });
+    toast("Test kopyalandı. Metni değiştirip 'A/B Testini Başlat' deyin; şu an aktif olan test duraklatılır.");
+  }
+
+  function cancelEditAbTest() {
+    editingAbTestId = null;
+    setAbTextLock(false);
+    document.getElementById("ab-form-title").textContent = "1. Gün A/B Testi Oluştur (Eşit %50 / %50 Dengeli Rastgele Dağıtım)";
+    document.getElementById("ab-submit-btn").textContent = "▶ A/B Testini Başlat";
+    document.getElementById("ab-cancel-edit-btn").style.display = "none";
+    document.getElementById("ab-sync-wrap").style.display = "none";
+    document.getElementById("ab-name").value = "";
+    document.getElementById("ab-sector").value = "all";
+    document.getElementById("ab-target").value = "100";
+    document.getElementById("ab-subj-a").value = "";
+    document.getElementById("ab-body-a").value = "";
+    document.getElementById("ab-subj-b").value = "";
+    document.getElementById("ab-body-b").value = "";
+  }
+
+  async function submitAbTest() {
     const payload = {
       name: document.getElementById("ab-name").value.trim() || "1. Gün A/B Testi",
       sector_key: document.getElementById("ab-sector").value,
@@ -2097,10 +2253,28 @@
     if (!payload.subject_a || !payload.body_a || !payload.subject_b || !payload.body_b) {
       return toast("Varyant A ve Varyant B konu/gövde alanlarını doldurun.", true);
     }
-    await api("/api/ab-tests", {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
-    });
-    toast(`A/B testi başlatıldı (${payload.target_total_sends} e-posta hedefi).`);
+    if (editingAbTestId) {
+      payload.sync_queued_drafts = document.getElementById("ab-sync-drafts").checked;
+      const save = (extra) => api(`/api/ab-tests/${editingAbTestId}`, {
+        method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...payload, ...extra }),
+      });
+      try {
+        if (payload.sync_queued_drafts) {
+          const p = await save({ dry_run: true });
+          const kept = p.protected_drafts ? ` Elle veya AI ile düzenlenmiş ${p.protected_drafts} taslağa dokunulmayacak.` : "";
+          if (!confirm(`${p.synced_drafts} bekleyen taslağın metni bu teste göre yeniden yazılacak.${kept} Devam edilsin mi?`)) return;
+        }
+        const res = await save({});
+        const extra = res.synced_drafts ? ` (${res.synced_drafts} bekleyen taslak güncellendi)` : "";
+        toast(`A/B testi güncellendi${extra}.`);
+      } catch (e) { toast(e.message, true); return; }
+      cancelEditAbTest();
+    } else {
+      await api("/api/ab-tests", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+      });
+      toast(`A/B testi başlatıldı (${payload.target_total_sends} e-posta hedefi).`);
+    }
     loadAbTests();
   }
 
@@ -2207,8 +2381,16 @@
   }
 
   async function deleteAccount(id) {
-    if (!confirm("Bu hesabı kaldırmak istiyor musunuz?")) return;
-    await api(`/api/accounts/${id}`, { method: "DELETE" });
+    try {
+      const i = await api(`/api/accounts/${id}/delete-impact`);
+      const lines = ["Bu hesap kaldırılsın mı? Kayıtlı şifresi silinir."];
+      if (i.followups_stopped) lines.push(`• ${i.followups_stopped} kişinin takip e-postaları durur (aynı adresi yeniden bağlarsanız devam eder).`);
+      if (i.day1_moved) lines.push(`• ${i.day1_moved} bekleyen 1. gün taslağı diğer hesaplara geçer.`);
+      if (i.messages_kept) lines.push(`• ${i.messages_kept} mesajlık yazışma geçmişi korunur; yeni yanıtlar artık senkronlanmaz.`);
+      if (!confirm(lines.join("\n"))) return;
+      await api(`/api/accounts/${id}`, { method: "DELETE" });
+      toast("Hesap kaldırıldı.");
+    } catch (e) { toast(e.message, true); }
     loadDashboard(); loadAccounts();
   }
 
@@ -2221,7 +2403,7 @@
   async function loadSettings() {
     const s = await api("/api/settings");
     document.getElementById("set-google-client-id").value = s.google_client_id || "";
-    document.getElementById("set-google-client-secret").value = s.google_client_secret || "";
+    showStoredSecret("set-google-client-secret", "clear-google-secret", s.google_client_secret_set === "true", "OAuth Client Secret (ör. GOCSPX-...)");
     document.getElementById("set-daily-limit").value = s.default_daily_limit || "20";
     document.getElementById("set-daily-new-limit").value = s.daily_new_leads_limit || "3";
     updateNewLimitHint();
@@ -2240,7 +2422,24 @@
     document.getElementById("set-optout").value = s.opt_out_footer || "";
     document.getElementById("set-notify-enabled").checked = (s.reply_notify_enabled || "true") === "true";
     document.getElementById("set-notify-email").value = s.reply_notify_email || "";
-    document.getElementById("set-mv-key").value = s.millionverifier_api_key || "";
+    showStoredSecret("set-mv-key", "clear-mv-key", s.millionverifier_api_key_set === "true", "MillionVerifier API Key");
+  }
+
+  // The server never sends secrets back: show only that one is stored
+  function showStoredSecret(inputId, clearBtnId, stored, emptyPlaceholder) {
+    const el = document.getElementById(inputId);
+    el.value = "";
+    el.placeholder = stored ? "•••••••• kayıtlı (değiştirmek için yenisini yazın)" : emptyPlaceholder;
+    document.getElementById(clearBtnId).style.display = stored ? "inline-flex" : "none";
+  }
+
+  async function clearSecret(key) {
+    if (!confirm("Kayıtlı değer silinsin mi?")) return;
+    await api("/api/settings", {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ values: {}, clear_secrets: [key] }),
+    });
+    toast("Kayıtlı değer silindi.");
+    loadSettings();
   }
 
   async function saveMvKey() {
@@ -2250,6 +2449,7 @@
       body: JSON.stringify({ values: { millionverifier_api_key: document.getElementById("set-mv-key").value.trim() } }),
     });
     toast("MillionVerifier API anahtarı kaydedildi.");
+    loadSettings();
   }
 
   async function checkMvCredits() {
@@ -2408,6 +2608,7 @@
       }),
     });
     toast("Google OAuth bilgileri kaydedildi.");
+    loadSettings();
   }
 
   async function startGoogleOAuth() {
@@ -2452,7 +2653,7 @@
     ];
     if (!businessDays.length) return toast("En az bir gönderim günü seçin.", true);
     state.businessDays = businessDays;
-    await api("/api/settings", {
+    try { await api("/api/settings", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -2473,6 +2674,7 @@
         },
       }),
     });
+    } catch (e) { return toast(e.message, true); }
     toast("Ayarlar ve günlük limit kaydedildi.");
     loadAccounts(); loadDashboard();
   }

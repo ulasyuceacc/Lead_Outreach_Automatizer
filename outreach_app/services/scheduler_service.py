@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import random
 import threading
 import time
@@ -12,7 +13,13 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from ..models import AbTest, DraftMessage, EmailAccount, Lead, OutreachCampaign, SectorTemplate
-from .email_service import log_outbound_message, send_email_via_account, sync_account_inbox
+from .email_service import (
+    NotSentError,
+    UncertainSendError,
+    log_outbound_message,
+    send_email_via_account,
+    sync_account_inbox,
+)
 from .name_gender import resolve_hitap
 from .settings_service import (
     get_all_settings,
@@ -23,7 +30,15 @@ from .settings_service import (
 )
 
 
+logger = logging.getLogger(__name__)
+
 STEP_SEQUENCE = [1, 3, 7, 12]
+# Minimum days since the previous mail actually went out. One day shorter than the planned gap, so the
+# normal 3/7/12 calendar is untouched and only a late step pushes the following ones back.
+MIN_GAP_DAYS = {7: 3, 12: 4}
+STOPPED_SEQUENCE = ("archived", "bounced", "replied", "unsubscribed", "completed")
+UNCERTAIN_PREFIX = "BELİRSİZ: "  # failed drafts that may have been delivered (UI warns before a retry)
+ACCOUNT_HOLD_SECONDS = 30 * 60
 
 
 def _next_step_day(current_day: int) -> int | None:
@@ -33,6 +48,107 @@ def _next_step_day(current_day: int) -> int | None:
         if d > current_day:
             return d
     return None
+
+
+def _utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def followup_due_at(camp: OutreachCampaign, step_day: int, last_sent_at: datetime | None) -> datetime | None:
+    """Due time of a follow-up: Day 1 + N days, but never sooner than MIN_GAP_DAYS after the last real send."""
+    d1 = _utc(camp.day1_sent_at)
+    if not d1:
+        return None
+    due = d1 + timedelta(days=step_day)
+    last = _utc(last_sent_at)
+    if last and step_day in MIN_GAP_DAYS:
+        due = max(due, last + timedelta(days=MIN_GAP_DAYS[step_day]))
+    return due
+
+
+def last_sequence_send_at(db: Session, campaign_id: int) -> datetime | None:
+    return (
+        db.query(func.max(DraftMessage.sent_at))
+        .filter(DraftMessage.campaign_id == campaign_id, DraftMessage.status == "sent", DraftMessage.step_day > 0)
+        .scalar()
+    )
+
+
+def schedule_next_step(db: Session, camp: OutreachCampaign) -> None:
+    """Recompute next_step_at from the campaign's current step (after a skip or a reactivation)."""
+    nxt = _next_step_day(camp.current_step_day)
+    if nxt == 1:
+        camp.next_step_at = datetime.now(timezone.utc)
+    elif nxt:
+        camp.next_step_at = followup_due_at(camp, nxt, last_sequence_send_at(db, camp.id))
+    else:
+        wait_days = int(get_all_settings(db).get("archive_after_day12_days", "3") or 3)
+        camp.next_step_at = (_utc(camp.day12_sent_at) or datetime.now(timezone.utc)) + timedelta(days=wait_days)
+
+
+def reactivate_sequence(db: Session, camp: OutreachCampaign) -> None:
+    """Stage was set back to 'yazildi' / 'mail_gonderildi': let the remaining steps run again."""
+    if camp.current_step_day >= 12:
+        camp.sequence_status = "completed"  # nothing left to send; 'active' would auto-archive it right away
+        camp.next_step_at = None
+        return
+    camp.sequence_status = "active"
+    if camp.current_step_day <= 0:
+        cancelled = (
+            db.query(DraftMessage)
+            .filter(
+                DraftMessage.campaign_id == camp.id,
+                DraftMessage.step_day == 1,
+                DraftMessage.status == "cancelled",
+            )
+            .order_by(DraftMessage.id.desc())
+            .first()
+        )
+        if cancelled:
+            cancelled.status = "draft"
+            cancelled.error_message = ""
+    schedule_next_step(db, camp)
+
+
+# --- Accounts whose mail server is unreachable / rejects the login are paused for a while, so an
+# internet outage does not run through the whole queue.
+_hold_lock = threading.Lock()
+_account_hold_until: dict[int, float] = {}
+
+
+def hold_account(account_id: int) -> None:
+    with _hold_lock:
+        _account_hold_until[account_id] = time.time() + ACCOUNT_HOLD_SECONDS
+
+
+def release_account(account_id: int) -> None:
+    with _hold_lock:
+        _account_hold_until.pop(account_id, None)
+
+
+def account_hold_seconds(account_id: int | None) -> int:
+    with _hold_lock:
+        return max(0, int(_account_hold_until.get(account_id or 0, 0) - time.time()))
+
+
+def recover_interrupted_sends(db: Session) -> int:
+    """Startup: a draft still 'sending' belongs to a process that died mid-send. Never resend it automatically."""
+    n = (
+        db.query(DraftMessage)
+        .filter(DraftMessage.status == "sending")
+        .update(
+            {
+                "status": "failed",
+                "error_message": UNCERTAIN_PREFIX
+                + "Uygulama gönderim sırasında kapandı; e-posta gitmiş olabilir. Önce Giden kutusunu kontrol edin.",
+            },
+            synchronize_session=False,
+        )
+    )
+    db.commit()
+    return n
 
 
 def reset_daily_counters_if_needed(db: Session) -> None:
@@ -152,7 +268,7 @@ def _pick_ab_variant(db: Session, sector_key: str) -> tuple[AbTest, str] | tuple
     if sent_total >= test.target_total_sends:
         test.status = "completed"
         test.completed_at = datetime.now(timezone.utc)
-        db.commit()
+        db.flush()  # callers commit
         return None, ""
 
     # Count non-cancelled drafts assigned so far for balanced 50/50 randomization
@@ -182,8 +298,8 @@ def _pick_ab_variant(db: Session, sector_key: str) -> tuple[AbTest, str] | tuple
     rem_b = max(0, target_b - assigned_b)
 
     if rem_a == 0 and rem_b == 0:
-        # Both buckets drafted; keep balanced fallback until sent_total reaches target
-        variant = "A" if assigned_a <= assigned_b else "B"
+        # Enough drafts are assigned. The test stays active until they are sent; new leads use the template.
+        return None, ""
     elif rem_a == 0:
         variant = "B"
     elif rem_b == 0:
@@ -192,6 +308,68 @@ def _pick_ab_variant(db: Session, sector_key: str) -> tuple[AbTest, str] | tuple
         variant = random.choices(["A", "B"], weights=[rem_a, rem_b], k=1)[0]
 
     return test, variant
+
+
+def ab_sent_count(db: Session, test_id: int) -> int:
+    db.flush()
+    return (
+        db.query(DraftMessage)
+        .filter(DraftMessage.ab_test_id == test_id, DraftMessage.step_day == 1, DraftMessage.status == "sent")
+        .count()
+    )
+
+
+def sync_ab_test_queued_drafts(db: Session, test: AbTest) -> dict[str, int]:
+    """
+    Re-render unsent Day 1 drafts already assigned to `test`, and (if `test` is active) assign unassigned
+    ones matching its sector until the test has enough drafts for its target.
+    Drafts personalized by AI or edited by hand are never touched. Caller commits.
+    Returns {"updated", "protected"}.
+    """
+    db.flush()  # autoflush is off: the queries below must see the edited test (sector, target, status)
+    updated = protected = 0
+
+    def render(d: DraftMessage, camp: OutreachCampaign, variant: str) -> bool:
+        lead = db.query(Lead).filter(Lead.id == camp.lead_id).first() if camp.lead_id else None
+        v = _template_vars(camp, lead)
+        subj = render_template_text(test.subject_a if variant == "A" else test.subject_b, v)
+        body = render_template_text(test.body_a if variant == "A" else test.body_b, v)
+        changed = (d.subject, d.body, d.ab_test_id, d.ab_variant) != (subj, body, test.id, variant)
+        d.subject, d.body, d.ab_test_id, d.ab_variant = subj, body, test.id, variant
+        camp.thread_subject, camp.ab_test_id, camp.ab_variant = subj, test.id, variant
+        return changed
+
+    def queued(*conds):
+        return (
+            db.query(DraftMessage, OutreachCampaign)
+            .join(OutreachCampaign, OutreachCampaign.id == DraftMessage.campaign_id)
+            .filter(DraftMessage.step_day == 1, DraftMessage.status == "draft", *conds)
+            .order_by(DraftMessage.id.asc())
+            .all()
+        )
+
+    for d, camp in queued(DraftMessage.ab_test_id == test.id):
+        if d.is_edited or d.ai_personalized:
+            protected += 1
+        elif render(d, camp, d.ab_variant if d.ab_variant in ("A", "B") else "A"):
+            updated += 1
+
+    if test.status == "active":
+        for d, camp in queued(DraftMessage.ab_test_id.is_(None)):
+            sec_key = camp.sector_key or "genel"
+            if test.sector_key not in ("all", sec_key):
+                continue
+            if d.is_edited or d.ai_personalized:
+                protected += 1
+                continue
+            ab_test, variant = _pick_ab_variant(db, sec_key)
+            if not ab_test or ab_test.id != test.id:
+                break  # target reached
+            render(d, camp, variant)
+            db.flush()
+            updated += 1
+
+    return {"updated": updated, "protected": protected}
 
 
 def enroll_leads_into_campaigns(
@@ -332,11 +510,11 @@ def generate_due_followup_drafts_and_archive(db: Session) -> dict[str, int]:
 
     for camp in active_campaigns:
         # Case A: Day 12 already sent -> check auto-archive after +3 days
-        if camp.current_step_day >= 12 and camp.day12_sent_at:
-            d12 = camp.day12_sent_at
-            if d12.tzinfo is None:
-                d12 = d12.replace(tzinfo=timezone.utc)
-            if now >= d12 + timedelta(days=archive_wait_days):
+        if camp.current_step_day >= 12:
+            d12 = _utc(camp.day12_sent_at)
+            # Day 12 skipped by the user: next_step_at holds the archive date
+            archive_at = d12 + timedelta(days=archive_wait_days) if d12 else _utc(camp.next_step_at)
+            if archive_at and now >= archive_at:
                 camp.stage = "arsivlendi"
                 camp.sequence_status = "archived"
                 camp.next_step_at = None
@@ -354,23 +532,22 @@ def generate_due_followup_drafts_and_archive(db: Session) -> dict[str, int]:
         if not camp.day1_sent_at:
             continue
 
-        d1 = camp.day1_sent_at
-        if d1.tzinfo is None:
-            d1 = d1.replace(tzinfo=timezone.utc)
-
-        # Day 3 = Day1 + 2 days (or +3 days from Day 1 send); user specified "3., 7. ve 12. gün":
-        # Day 1 is sent on day 0 -> Day 3 (+3 days), Day 7 (+7 days), Day 12 (+12 days) from Day 1
-        due_at = d1 + timedelta(days=next_day)
+        # Day 1 is sent on day 0 -> Day 3 (+3 days), Day 7 (+7 days), Day 12 (+12 days) from Day 1,
+        # with a minimum gap after the previous mail (see MIN_GAP_DAYS)
+        if now < followup_due_at(camp, next_day, None):
+            continue
+        due_at = followup_due_at(camp, next_day, last_sequence_send_at(db, camp.id))
         if now < due_at:
+            camp.next_step_at = due_at
             continue
 
-        # Avoid duplicate pending draft for same step
+        # One draft per step. 'failed' counts too: it waits for a manual retry instead of being recreated each tick
         existing_draft = (
             db.query(DraftMessage)
             .filter(
                 DraftMessage.campaign_id == camp.id,
                 DraftMessage.step_day == next_day,
-                DraftMessage.status.in_(("draft", "sending", "sent")),
+                DraftMessage.status.in_(("draft", "sending", "sent", "failed", "skipped")),
             )
             .first()
         )
@@ -429,32 +606,47 @@ def count_day1_sent_today(db: Session, account_id: int) -> int:
     return cnt
 
 
+def _sequence_stopped(campaign: OutreachCampaign) -> bool:
+    return campaign.stage in ("arsivlendi", "bounce") or campaign.sequence_status in STOPPED_SEQUENCE
+
+
+def _cancel_stopped(db: Session, draft: DraftMessage, campaign: OutreachCampaign) -> dict[str, Any]:
+    draft.status = "cancelled"
+    draft.error_message = f"Kayıt '{campaign.stage}' durumunda olduğu için gönderilmedi."
+    db.commit()
+    return {"ok": False, "error": f"Bu kayıt '{campaign.stage}' durumunda; takip e-postası gönderilmez."}
+
+
 def send_draft_now(db: Session, draft_id: int, *, bypass_limit: bool = False) -> dict[str, Any]:
-    """Sends a single draft via its assigned sender account (sticky thread) and updates campaign state."""
+    """Sends a single draft via its assigned sender account (sticky thread) and updates campaign state.
+
+    Auto-send, bulk send and the "Gönder" button may pick the same draft at the same time: the draft is
+    claimed with one conditional UPDATE, so exactly one of them sends it.
+    """
     reset_daily_counters_if_needed(db)
-    draft = db.query(DraftMessage).filter(DraftMessage.id == draft_id).first()
+    # populate_existing: the session may hold an older copy of these rows
+    draft = db.query(DraftMessage).populate_existing().filter(DraftMessage.id == draft_id).first()
     if not draft:
         return {"ok": False, "error": "Taslak bulunamadı."}
     if draft.status == "sent":
         return {"ok": False, "error": "Bu taslak zaten gönderilmiş."}
+    if draft.status != "draft":
+        return {"ok": False, "error": "Bu taslak şu an gönderilemez (gönderiliyor, iptal edilmiş veya hatalı)."}
 
-    campaign = db.query(OutreachCampaign).filter(OutreachCampaign.id == draft.campaign_id).first()
+    campaign = (
+        db.query(OutreachCampaign).populate_existing().filter(OutreachCampaign.id == draft.campaign_id).first()
+    )
     if not campaign:
         return {"ok": False, "error": "İlgili takip kaydı bulunamadı."}
-    if draft.step_day > 0 and (
-        campaign.stage in ("arsivlendi", "bounce") or campaign.sequence_status in ("archived", "bounced", "replied", "unsubscribed")
-    ):
-        draft.status = "cancelled"
-        draft.error_message = f"Kayıt '{campaign.stage}' durumunda olduğu için gönderilmedi."
-        db.commit()
-        return {"ok": False, "error": f"Bu kayıt '{campaign.stage}' durumunda; takip e-postası gönderilmez."}
+    if draft.step_day > 0 and _sequence_stopped(campaign):
+        return _cancel_stopped(db, draft, campaign)
 
     # Ensure account assigned (sticky sender!)
     acc = None
     if draft.account_id:
-        acc = db.query(EmailAccount).filter(EmailAccount.id == draft.account_id).first()
+        acc = db.query(EmailAccount).populate_existing().filter(EmailAccount.id == draft.account_id).first()
     elif campaign.account_id:
-        acc = db.query(EmailAccount).filter(EmailAccount.id == campaign.account_id).first()
+        acc = db.query(EmailAccount).populate_existing().filter(EmailAccount.id == campaign.account_id).first()
     if not acc:
         acc = pick_sender_account_for_company(db, campaign.company_name)
         if acc:
@@ -496,10 +688,21 @@ def send_draft_now(db: Session, draft_id: int, *, bypass_limit: bool = False) ->
                 "error": f"{acc.email} günlük yeni adres (1. Gün) limitine ({new_limit}) ulaştı. Kalan kota 3/7/12. gün takiplerine ayrıldı.",
             }
 
-    try:
-        draft.status = "sending"
-        db.commit()
+    # Atomic claim: only one sender can turn 'draft' into 'sending'
+    db.flush()
+    claimed = (
+        db.query(DraftMessage)
+        .filter(DraftMessage.id == draft_id, DraftMessage.status == "draft")
+        .update({"status": "sending"}, synchronize_session=False)
+    )
+    db.commit()  # also expires the loaded rows, so the checks below read fresh values
+    if claimed != 1:
+        return {"ok": False, "error": "Bu taslak şu anda başka bir işlem tarafından gönderiliyor veya değişti."}
+    if draft.step_day > 0 and _sequence_stopped(campaign):
+        return _cancel_stopped(db, draft, campaign)
 
+    acc_id, acc_email = acc.id, acc.email
+    try:
         result = send_email_via_account(
             acc,
             db,
@@ -509,85 +712,111 @@ def send_draft_now(db: Session, draft_id: int, *, bypass_limit: bool = False) ->
             thread_id=campaign.gmail_thread_id or "",
             in_reply_to=campaign.last_message_id_header or "",
         )
-
-        now = datetime.now(timezone.utc)
-        draft.status = "sent"
-        draft.sent_at = now
-        draft.gmail_message_id = result.get("gmail_message_id", "")
-        draft.gmail_thread_id = result.get("gmail_thread_id", "")
-        draft.error_message = ""
-
-        log_outbound_message(
-            db,
-            acc,
-            result,
-            to_email=draft.to_email,
-            subject=draft.subject,
-            body_text=draft.body,
-            thread_id=campaign.gmail_thread_id or "",
-            campaign_id=campaign.id,
-        )
-
-        acc.sent_today += 1
-        acc.sent_today_date = tr_today_str()
-        acc.last_send_at = now
-
-        # Update campaign tracking record
-        campaign.account_id = acc.id
-        campaign.last_message_at = now
-        if campaign.stage == "yazildi":
-            campaign.stage = "mail_gonderildi"
-        if result.get("gmail_thread_id"):
-            campaign.gmail_thread_id = result["gmail_thread_id"]
-        if result.get("message_id_header"):
-            campaign.last_message_id_header = result["message_id_header"]
-        if draft.step_day == 1:
-            campaign.day1_sent_at = now
-            campaign.thread_subject = draft.subject
-            campaign.current_step_day = 1
-            campaign.next_step_at = now + timedelta(days=3)
-        elif draft.step_day == 3:
-            campaign.current_step_day = 3
-            d1 = campaign.day1_sent_at or now
-            if d1.tzinfo is None:
-                d1 = d1.replace(tzinfo=timezone.utc)
-            campaign.next_step_at = d1 + timedelta(days=7)
-        elif draft.step_day == 7:
-            campaign.current_step_day = 7
-            d1 = campaign.day1_sent_at or now
-            if d1.tzinfo is None:
-                d1 = d1.replace(tzinfo=timezone.utc)
-            campaign.next_step_at = d1 + timedelta(days=12)
-        elif draft.step_day == 12:
-            campaign.current_step_day = 12
-            campaign.day12_sent_at = now
-            wait_days = int(get_all_settings(db).get("archive_after_day12_days", "3") or 3)
-            campaign.next_step_at = now + timedelta(days=wait_days)
-
-        # Auto-complete A/B test once target_total_sends Day-1 emails have been sent
-        if draft.step_day == 1 and draft.ab_test_id:
-            ab = db.query(AbTest).filter(AbTest.id == draft.ab_test_id, AbTest.status == "active").first()
-            if ab:
-                sent_cnt = (
-                    db.query(DraftMessage)
-                    .filter(
-                        DraftMessage.ab_test_id == ab.id,
-                        DraftMessage.step_day == 1,
-                        DraftMessage.status == "sent",
-                    )
-                    .count()
-                )
-                if sent_cnt >= ab.target_total_sends:
-                    ab.status = "completed"
-                    ab.completed_at = now
-
-        db.commit()
-        return {"ok": True, "draft_id": draft.id, "account": acc.email, "thread_id": campaign.gmail_thread_id}
-    except Exception as exc:
-        draft.status = "failed"
-        draft.error_message = str(exc)[:500]
-        db.commit()
+    except NotSentError as exc:
+        # Never reached the server: keep it in the queue and give the account a break
+        hold_account(acc_id)
+        _finish_unsent(db, draft_id, "draft", str(exc))
+        return {"ok": False, "retry_later": True, "error": f"{exc} (Taslak kuyrukta kaldı.)"}
+    except UncertainSendError as exc:
+        error = f"{UNCERTAIN_PREFIX}{exc} E-posta gitmiş olabilir; tekrar denemeden önce Giden kutusunu kontrol edin."
+        _finish_unsent(db, draft_id, "failed", error)
+        return {"ok": False, "error": error}
+    except Exception as exc:  # noqa: BLE001
+        _finish_unsent(db, draft_id, "failed", str(exc))
         return {"ok": False, "error": str(exc)}
+
+    release_account(acc_id)
+    return _record_sent(db, draft_id, acc_id, acc_email, result, datetime.now(timezone.utc))
+
+
+def _finish_unsent(db: Session, draft_id: int, status: str, error: str) -> None:
+    db.rollback()
+    db.query(DraftMessage).filter(DraftMessage.id == draft_id).update(
+        {"status": status, "error_message": error[:500]}, synchronize_session=False
+    )
+    db.commit()
+
+
+def _record_sent(
+    db: Session, draft_id: int, acc_id: int, acc_email: str, result: dict[str, str], now: datetime
+) -> dict[str, Any]:
+    """The mail is out. Whatever happens here, the draft must never look unsent (that would cause a resend)."""
+    for attempt in range(3):
+        try:
+            thread_id = _apply_sent(db, draft_id, acc_id, result, now)
+            db.commit()
+            return {"ok": True, "draft_id": draft_id, "account": acc_email, "thread_id": thread_id}
+        except Exception as exc:  # noqa: BLE001
+            db.rollback()
+            logger.exception("[send] Taslak %s gönderildi ama kayıt yazılamadı (deneme %s): %s", draft_id, attempt + 1, exc)
+            time.sleep(0.5 * (attempt + 1))
+    warning = "E-posta gönderildi ama takip kaydı eksik yazıldı; kaydı Takip Paneli'nden kontrol edin."
+    try:
+        db.query(DraftMessage).filter(DraftMessage.id == draft_id).update(
+            {"status": "sent", "sent_at": now, "error_message": warning}, synchronize_session=False
+        )
+        db.commit()
+    except Exception:  # noqa: BLE001
+        db.rollback()  # stays 'sending'; startup recovery flags it as uncertain
+    return {"ok": True, "draft_id": draft_id, "account": acc_email, "thread_id": "", "warning": warning}
+
+
+def _apply_sent(db: Session, draft_id: int, acc_id: int, result: dict[str, str], now: datetime) -> str:
+    draft = db.query(DraftMessage).populate_existing().filter(DraftMessage.id == draft_id).one()
+    campaign = db.query(OutreachCampaign).populate_existing().filter(OutreachCampaign.id == draft.campaign_id).one()
+    acc = db.query(EmailAccount).populate_existing().filter(EmailAccount.id == acc_id).one()
+
+    draft.status = "sent"
+    draft.sent_at = now
+    draft.account_id = acc.id
+    draft.gmail_message_id = result.get("gmail_message_id", "")
+    draft.gmail_thread_id = result.get("gmail_thread_id", "")
+    draft.error_message = ""
+
+    log_outbound_message(
+        db,
+        acc,
+        result,
+        to_email=draft.to_email,
+        subject=draft.subject,
+        body_text=draft.body,
+        thread_id=campaign.gmail_thread_id or "",
+        campaign_id=campaign.id,
+    )
+
+    acc.sent_today += 1
+    acc.sent_today_date = tr_today_str()
+    acc.last_send_at = now
+
+    # Update campaign tracking record
+    campaign.account_id = acc.id
+    campaign.last_message_at = now
+    if campaign.stage == "yazildi":
+        campaign.stage = "mail_gonderildi"
+    if result.get("gmail_thread_id"):
+        campaign.gmail_thread_id = result["gmail_thread_id"]
+    if result.get("message_id_header"):
+        campaign.last_message_id_header = result["message_id_header"]
+
+    if draft.step_day == 1:
+        campaign.day1_sent_at = now
+        campaign.thread_subject = draft.subject
+    elif draft.step_day == 12:
+        campaign.day12_sent_at = now
+    if draft.step_day in STEP_SEQUENCE:
+        campaign.current_step_day = draft.step_day
+        # A reply or a stage change that arrived while we were sending keeps its own next_step_at
+        if not _sequence_stopped(campaign):
+            db.flush()
+            schedule_next_step(db, campaign)
+
+    # Auto-complete A/B test once target_total_sends Day-1 emails have been sent
+    if draft.step_day == 1 and draft.ab_test_id:
+        ab = db.query(AbTest).filter(AbTest.id == draft.ab_test_id, AbTest.status == "active").first()
+        if ab and ab_sent_count(db, ab.id) >= ab.target_total_sends:
+            ab.status = "completed"
+            ab.completed_at = now
+    return campaign.gmail_thread_id or ""
 
 
 _auto_lock = threading.Lock()
@@ -631,8 +860,17 @@ def get_auto_send_status(db: Session) -> dict[str, Any]:
         d1_cap = min(total_left - f_send, day1_left)
         followup_sendable += f_send
         day1_capacity += d1_cap
-        per_account.append({"email": acc.email, "sent_today": acc.sent_today, "day1_left": d1_cap, "followups_due": f_send})
-        if f_send + d1_cap > 0:
+        hold = account_hold_seconds(acc.id)
+        per_account.append(
+            {
+                "email": acc.email,
+                "sent_today": acc.sent_today,
+                "day1_left": d1_cap,
+                "followups_due": f_send,
+                "hold_minutes": (hold + 59) // 60,
+            }
+        )
+        if f_send + d1_cap > 0 and not hold:
             last = acc.last_send_at
             if last and last.tzinfo is None:
                 last = last.replace(tzinfo=timezone.utc)
@@ -722,7 +960,7 @@ def run_periodic_tick(db: Session) -> dict[str, Any]:
         required_gap = random.randint(min(min_j, max_j), max(min_j, max_j))
 
         for acc in db.query(EmailAccount).filter(EmailAccount.is_active == True).all():  # noqa: E712
-            if acc.sent_today >= acc.daily_limit:
+            if acc.sent_today >= acc.daily_limit or account_hold_seconds(acc.id):
                 continue
             last_send = acc.last_send_at
             if last_send and last_send.tzinfo is None:
@@ -910,7 +1148,18 @@ def start_bulk_send_job(db: Session, draft_ids: list[int]) -> dict[str, Any]:
                     elif not first_send:
                         wait_sec = random.randint(12, 28)
 
+                    if account_hold_seconds(acc_id):
+                        remaining.pop(0)
+                        with _bulk_lock:
+                            _bulk_state["processed"] += 1
+                            _bulk_state["failed"] += 1
+                            _bulk_state["last_error"] = "Hesaba bağlanılamadığı için beklemede; taslak kuyrukta kaldı."
+                        continue
+
                     if wait_sec > 0:
+                        # Nothing read before the wait may be trusted after it: auto-send, the user or an
+                        # incoming reply can change this draft meanwhile.
+                        bg_db.close()
                         with _bulk_lock:
                             _bulk_state["waiting_seconds"] = wait_sec
                         for sec_left in range(wait_sec, 0, -1):

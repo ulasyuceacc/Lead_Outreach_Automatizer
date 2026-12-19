@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import smtplib
+import ssl
 from datetime import datetime, timedelta, timezone
 from email.header import decode_header
 from email.mime.text import MIMEText
@@ -19,11 +20,13 @@ from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from ..config import APP_BASE_URL, BRAND_DOMAIN, GMAIL_SCOPES, NOTIFY_EMAIL
 from ..crypto import decrypt_secret, encrypt_secret
-from ..models import AppSetting, DraftMessage, EmailAccount, InboxMessage, Lead, OutreachCampaign, VerifiedEmailCache
+from ..models import AbTest, AppSetting, DraftMessage, EmailAccount, InboxMessage, Lead, OutreachCampaign, VerifiedEmailCache
 from .settings_service import get_all_settings
 
 logger = logging.getLogger(__name__)
@@ -35,11 +38,14 @@ REPLY_NOTIFY_MAX_AGE_HOURS = 48
 BOUNCE_SENDERS = (
     "mailer-daemon@", "postmaster@", "mail-daemon@", "bounce@", "return@", "nobody@"
 )
-BOUNCE_KEYWORDS = (
-    "delivery status notification", "undeliverable", "mail delivery subsystem",
-    "address not found", "message not delivered", "550 ", "user unknown",
-    "mailbox unavailable", "teslim edilemedi", "iletilmedi",
+# Only meaningful in the subject, and only together with an enhanced status code (5.x.x) in the body:
+# a customer may well write "0212 550 12 34" or "teslim edilemedi" in a normal reply.
+BOUNCE_SUBJECT_KEYWORDS = (
+    "delivery status notification", "undeliverable", "undelivered", "delivery failure", "mail delivery",
+    "address not found", "message not delivered", "returned mail", "failure notice",
+    "teslim edilemedi", "iletilmedi",
 )
+PERMANENT_FAILURE_CODE_RE = re.compile(r"(?<![\d.])5\.\d{1,3}\.\d{1,3}(?![\d.]*\d)")
 UNSUBSCRIBE_SUBJECT_RE = re.compile(
     r"^\s*(re:\s*)?(unsubscribe|abonelikten\s+çık|listeden\s+çıkar)\b", re.IGNORECASE
 )
@@ -64,13 +70,19 @@ def classify_incoming_email(
     """Returns (is_bounce, is_auto_reply)."""
     fe = (from_email or "").lower()
     sub = (subject or "").lower()
-    body = (body_text or "").lower()[:1200]
+    body = (body_text or "").lower()
     hdrs = {k.lower(): (v or "").lower() for k, v in (headers or {}).items()}
 
+    ctype = hdrs.get("content-type", "")
+    # Read receipts are multipart/report too (report-type=disposition-notification)
+    is_delivery_report = "multipart/report" in ctype and "disposition-notification" not in ctype
     is_bounce = (
         any(b in fe for b in BOUNCE_SENDERS)
-        or any(k in sub or k in body for k in BOUNCE_KEYWORDS)
-        or "multipart/report" in hdrs.get("content-type", "")
+        or is_delivery_report
+        or (
+            any(k in sub for k in BOUNCE_SUBJECT_KEYWORDS)
+            and bool(PERMANENT_FAILURE_CODE_RE.search(body[:8000]))
+        )
     )
     if is_bounce:
         return True, False
@@ -177,6 +189,86 @@ def _extract_gmail_body(payload: dict[str, Any]) -> str:
 # Sending (Gmail OAuth2 API or SMTP Fallback)
 # ---------------------------------------------------------------------------
 
+class NotSentError(ValueError):
+    """Failed before the message was handed to the mail server: certainly not delivered, safe to retry."""
+
+
+class UncertainSendError(RuntimeError):
+    """Connection broke while the message was being handed over: it may or may not have been delivered."""
+
+
+def tls_context() -> ssl.SSLContext:
+    """smtplib/imaplib do NOT verify certificates by default; this context does (CA + host name)."""
+    return ssl.create_default_context()
+
+
+def _describe_connection_error(exc: BaseException, host: str) -> str:
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return (
+            f"{host} sunucusunun güvenlik sertifikası doğrulanamadı; şifre gönderilmedi. "
+            f"Ağ bağlantınızı ve sunucu adını kontrol edin. ({exc.verify_message or exc})"
+        )
+    return f"{host} sunucusuna bağlanılamadı: {exc}"
+
+
+def _smtp_send(account: EmailAccount, password: str, to_email: str, raw_message: str) -> None:
+    host, port = account.smtp_host, int(account.smtp_port or 587)
+    srv = None
+    try:
+        try:
+            if port == 465:
+                srv = smtplib.SMTP_SSL(host, port, timeout=20, context=tls_context())
+            else:
+                srv = smtplib.SMTP(host, port, timeout=20)
+                srv.ehlo()
+                srv.starttls(context=tls_context())
+            srv.login(account.email, password)
+        except smtplib.SMTPAuthenticationError as exc:
+            if "gmail.com" in (host or "").lower():
+                raise NotSentError(
+                    "Google Workspace normal şifreyi SMTP'de kabul etmez. "
+                    "Lütfen 2 Adımlı Doğrulamayı açıp 16 haneli Google Uygulama Şifresi (App Password) girin veya Gmail OAuth2 ile bağlanın."
+                ) from exc
+            raise NotSentError(f"SMTP girişi reddedildi: {exc}") from exc
+        except (OSError, smtplib.SMTPException) as exc:
+            raise NotSentError(_describe_connection_error(exc, host)) from exc
+
+        try:
+            srv.sendmail(account.email, [to_email], raw_message)
+        except (
+            smtplib.SMTPRecipientsRefused,
+            smtplib.SMTPSenderRefused,
+            smtplib.SMTPDataError,
+        ):
+            raise  # the server answered with a refusal: definitely not accepted
+        except (OSError, smtplib.SMTPException) as exc:
+            raise UncertainSendError(f"Gönderim sırasında bağlantı koptu: {exc}") from exc
+    finally:
+        # The mail is already accepted at this point: a failing QUIT must not look like a failed send
+        if srv is not None:
+            try:
+                srv.quit()
+            except Exception:  # noqa: BLE001
+                srv.close()
+
+
+def _gmail_api_send(account: EmailAccount, db: Session, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        service = _get_gmail_service(account, db)
+    except Exception as exc:  # noqa: BLE001
+        raise NotSentError(f"Gmail bağlantısı kurulamadı: {exc}") from exc
+    try:
+        return service.users().messages().send(userId="me", body=payload).execute()
+    except HttpError as exc:
+        if exc.resp.status in (401, 403, 429):
+            raise NotSentError(f"Gmail gönderimi kabul etmedi: {exc}") from exc
+        if exc.resp.status < 500:
+            raise
+        raise UncertainSendError(f"Gmail sunucu hatası: {exc}") from exc
+    except Exception as exc:  # noqa: BLE001
+        raise UncertainSendError(f"Gönderim sırasında bağlantı koptu: {exc}") from exc
+
+
 def send_email_via_account(
     account: EmailAccount,
     db: Session,
@@ -222,12 +314,11 @@ def send_email_via_account(
         msg["References"] = in_reply_to
 
     if account.provider == "gmail_oauth":
-        service = _get_gmail_service(account, db)
         raw_b64 = base64.urlsafe_b64encode(msg.as_bytes()).decode("utf-8")
         payload: dict[str, Any] = {"raw": raw_b64}
         if thread_id:
             payload["threadId"] = thread_id
-        sent = service.users().messages().send(userId="me", body=payload).execute()
+        sent = _gmail_api_send(account, db, payload)
         return {
             "gmail_message_id": sent.get("id", ""),
             "gmail_thread_id": sent.get("threadId", thread_id),
@@ -237,27 +328,10 @@ def send_email_via_account(
     # Fallback: SMTP (App Password)
     password = decrypt_secret(account.encrypted_password)
     if not password:
-        raise ValueError(f"{account.email} için SMTP şifresi kayıtlı değil.")
+        raise NotSentError(f"{account.email} için SMTP şifresi kayıtlı değil.")
     if "gmail.com" in (account.smtp_host or "").lower():
         password = password.replace(" ", "").strip()
-    try:
-        if int(account.smtp_port or 587) == 465:
-            with smtplib.SMTP_SSL(account.smtp_host, int(account.smtp_port), timeout=20) as srv:
-                srv.login(account.email, password)
-                srv.sendmail(account.email, [to_email], msg.as_string())
-        else:
-            with smtplib.SMTP(account.smtp_host, int(account.smtp_port or 587), timeout=20) as srv:
-                srv.ehlo()
-                srv.starttls()
-                srv.login(account.email, password)
-                srv.sendmail(account.email, [to_email], msg.as_string())
-    except smtplib.SMTPAuthenticationError as exc:
-        if "gmail.com" in (account.smtp_host or "").lower():
-            raise ValueError(
-                "Google Workspace normal şifreyi SMTP'de kabul etmez. "
-                "Lütfen 2 Adımlı Doğrulamayı açıp 16 haneli Google Uygulama Şifresi (App Password) girin veya Gmail OAuth2 ile bağlanın."
-            ) from exc
-        raise
+    _smtp_send(account, password, to_email, msg.as_string())
 
     return {
         "gmail_message_id": msg_id_hdr,
@@ -506,6 +580,24 @@ def refresh_conversation_stage(db: Session, campaign: OutreachCampaign) -> None:
         campaign.next_step_at = in_at  # their newer reply needs an answer again
 
 
+def repair_orphan_links(db: Session) -> int:
+    """Idempotent startup repair: clear references to deleted campaigns / A/B tests. SQLite reuses the highest
+    freed id, so a leftover reference could otherwise attach old mails or results to a new record."""
+    fixed = (
+        db.query(InboxMessage)
+        .filter(InboxMessage.campaign_id.isnot(None), InboxMessage.campaign_id.notin_(select(OutreachCampaign.id)))
+        .update({"campaign_id": None}, synchronize_session=False)
+    )
+    for model in (DraftMessage, OutreachCampaign):
+        fixed += (
+            db.query(model)
+            .filter(model.ab_test_id.isnot(None), model.ab_test_id.notin_(select(AbTest.id)))
+            .update({"ab_test_id": None, "ab_variant": ""}, synchronize_session=False)
+        )
+    db.commit()
+    return fixed
+
+
 def backfill_conversations(db: Session) -> dict[str, int]:
     """Idempotent repair run at startup so every conversation is complete in the unified inbox:
     1) sequence mails sent before inbox logging existed are copied in from DraftMessage,
@@ -635,29 +727,51 @@ def log_outbound_message(
     """Records a mail sent from the panel in the unified inbox (Giden) right away.
     Later Sent-folder syncs skip it via external_id / Message-ID dedup."""
     now = datetime.now(timezone.utc)
-    db.add(
-        InboxMessage(
-            account_id=account.id,
-            external_id=sent.get("gmail_message_id") or f"out-{now.timestamp()}",
-            thread_id=sent.get("gmail_thread_id") or thread_id or "",
-            message_id_header=sent.get("message_id_header", ""),
-            from_email=account.email.lower().strip(),
-            from_name=account.display_name or account.email,
-            to_email=(to_email or "").lower().strip(),
-            subject=subject,
-            snippet=body_text[:220],
-            body_text=body_text[:15000],
-            received_at=now,
-            is_read=True,
-            is_outbound=True,
-            campaign_id=campaign_id,
-        )
+    ext_id = sent.get("gmail_message_id") or ""
+    hdr_id = sent.get("message_id_header") or ""
+    # A Sent-folder sync running at the same moment may already have stored this very mail
+    known = [c for c, v in ((InboxMessage.external_id == ext_id, ext_id), (InboxMessage.message_id_header == hdr_id, hdr_id)) if v]
+    existing = (
+        db.query(InboxMessage).filter(InboxMessage.account_id == account.id, or_(*known)).first() if known else None
     )
+    if existing:
+        if campaign_id:
+            existing.campaign_id = campaign_id
+    else:
+        db.add(_outbound_row(account, sent, now, to_email, subject, body_text, thread_id, campaign_id))
     if campaign_id:
         db.flush()
         campaign = db.query(OutreachCampaign).filter(OutreachCampaign.id == campaign_id).first()
         if campaign:
             refresh_conversation_stage(db, campaign)
+
+
+def _outbound_row(
+    account: EmailAccount,
+    sent: dict[str, str],
+    now: datetime,
+    to_email: str,
+    subject: str,
+    body_text: str,
+    thread_id: str,
+    campaign_id: int | None,
+) -> InboxMessage:
+    return InboxMessage(
+        account_id=account.id,
+        external_id=sent.get("gmail_message_id") or f"out-{now.timestamp()}",
+        thread_id=sent.get("gmail_thread_id") or thread_id or "",
+        message_id_header=sent.get("message_id_header", ""),
+        from_email=account.email.lower().strip(),
+        from_name=account.display_name or account.email,
+        to_email=(to_email or "").lower().strip(),
+        subject=subject,
+        snippet=body_text[:220],
+        body_text=body_text[:15000],
+        received_at=now,
+        is_read=True,
+        is_outbound=True,
+        campaign_id=campaign_id,
+    )
 
 
 def _find_imap_sent_folder(imap: imaplib.IMAP4_SSL) -> str:
@@ -843,7 +957,7 @@ def sync_account_inbox(account: EmailAccount, db: Session, max_messages: int = 3
                 raise ValueError("IMAP şifresi kayıtlı değil.")
             if "gmail.com" in (account.imap_host or "").lower():
                 password = password.replace(" ", "").strip()
-            with imaplib.IMAP4_SSL(account.imap_host, int(account.imap_port or 993)) as imap:
+            with imaplib.IMAP4_SSL(account.imap_host, int(account.imap_port or 993), ssl_context=tls_context(), timeout=25) as imap:
                 try:
                     imap.login(account.email, password)
                 except imaplib.IMAP4.error as exc:
@@ -922,6 +1036,8 @@ def sync_account_inbox(account: EmailAccount, db: Session, max_messages: int = 3
         db.commit()
         return {"ok": True, "new_messages": new_count}
     except Exception as exc:
-        account.status_message = f"Senkron hatası: {str(exc)[:180]}"
+        error = _describe_connection_error(exc, account.imap_host) if isinstance(exc, ssl.SSLCertVerificationError) else str(exc)
+        db.rollback()
+        account.status_message = f"Senkron hatası: {error[:180]}"
         db.commit()
-        return {"ok": False, "error": str(exc), "new_messages": new_count}
+        return {"ok": False, "error": error, "new_messages": new_count}
