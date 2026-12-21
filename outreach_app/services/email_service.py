@@ -408,7 +408,12 @@ def _process_incoming_message(
                 em_low = em_hit.lower()
                 if em_low == account.email.lower():
                     continue
-                mc = db.query(OutreachCampaign).filter(OutreachCampaign.contact_email == em_low).first()
+                mc = (
+                    db.query(OutreachCampaign)
+                    .filter(OutreachCampaign.contact_email.ilike(em_low))
+                    .order_by(OutreachCampaign.id.desc())
+                    .first()
+                )
                 if mc:
                     matched_campaign = mc
                     break
@@ -452,10 +457,10 @@ def _process_incoming_message(
                 (matched_campaign.notes + "\n" if matched_campaign.notes else "")
                 + f"[BOUNCE] E-posta teslim edilemedi ({received_at.strftime('%Y-%m-%d %H:%M')})"
             )
-            # Cancel any pending drafts for this bounced contact
+            # Cancel any pending/failed drafts for this bounced contact
             db.query(DraftMessage).filter(
-                DraftMessage.campaign_id == matched_campaign.id, DraftMessage.status == "draft"
-            ).update({"status": "cancelled", "error_message": "Bounce nedeniyle iptal edildi"})
+                DraftMessage.campaign_id == matched_campaign.id, DraftMessage.status.in_(("draft", "failed"))
+            ).update({"status": "cancelled", "error_message": "Bounce nedeniyle iptal edildi"}, synchronize_session=False)
 
             # Also mark the Lead & permanent VerifiedEmailCache as invalid so it's never mailed again!
             bounced_email = (matched_campaign.contact_email or "").lower().strip()

@@ -22,9 +22,13 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "business_days": "1,2,3,4,5",          # Pzt-Cum (1=Pzt .. 7=Paz)
     "min_jitter_seconds": "180",           # 3 dk
     "max_jitter_seconds": "420",           # 7 dk
+    "same_domain_cooldown_minutes": "180", # Aynı şirket alan adına (domain) iki e-posta arası min bekleme (dk)
     "default_daily_limit": "20",
     "daily_new_leads_limit": "3",          # Hesap başına günlük yeni adres (1. Gün) limiti
     "inbox_sync_interval_minutes": "5",
+    "followup_day3_enabled": "true",       # 3. gün takip e-postası gönderilsin mi
+    "followup_day7_enabled": "true",       # 7. gün takip e-postası gönderilsin mi
+    "followup_day12_enabled": "true",      # 12. gün takip e-postası gönderilsin mi
     "archive_after_day12_days": "3",       # 12. gün gönderiminden 3 gün sonra arşivle
     "opt_out_footer": "",                  # Boş = 1-e-1 doğal görünüm (toplu mail sinyali vermez)
     "google_client_id": "",

@@ -754,6 +754,12 @@
           </div>
         </div>
         <div>
+          <label class="muted">Gönderilecek Takip Adımları (1. Gün her zaman gönderilir)</label>
+          <div style="display:flex; gap:14px; margin:6px 0 12px; flex-wrap:wrap; align-items:center;">
+            <label style="display:flex; align-items:center; gap:5px;"><input type="checkbox" id="set-followup-d3" checked /> 3. Gün Takip</label>
+            <label style="display:flex; align-items:center; gap:5px;"><input type="checkbox" id="set-followup-d7" checked /> 7. Gün Takip</label>
+            <label style="display:flex; align-items:center; gap:5px;"><input type="checkbox" id="set-followup-d12" checked /> 12. Gün Takip</label>
+          </div>
           <label class="muted">12. Gün Sonrası Otomatik Arşiv Bekleme (Gün)</label>
           <input id="set-archive-days" type="number" value="3" style="width:120px; display:block; margin:6px 0 12px;" />
           <label class="muted">Opt-out / KVKK Alt Bilgisi (Boş bırakılırsa eklenmez)</label>
@@ -2418,6 +2424,9 @@
     document.getElementById("set-bd-sun").checked = bd.includes("7");
     document.getElementById("set-jitter-min").value = s.min_jitter_seconds || "180";
     document.getElementById("set-jitter-max").value = s.max_jitter_seconds || "420";
+    document.getElementById("set-followup-d3").checked = (s.followup_day3_enabled || "true") === "true";
+    document.getElementById("set-followup-d7").checked = (s.followup_day7_enabled || "true") === "true";
+    document.getElementById("set-followup-d12").checked = (s.followup_day12_enabled || "true") === "true";
     document.getElementById("set-archive-days").value = s.archive_after_day12_days || "3";
     document.getElementById("set-optout").value = s.opt_out_footer || "";
     document.getElementById("set-notify-enabled").checked = (s.reply_notify_enabled || "true") === "true";
@@ -2667,6 +2676,9 @@
           business_days: businessDays.join(","),
           min_jitter_seconds: document.getElementById("set-jitter-min").value,
           max_jitter_seconds: document.getElementById("set-jitter-max").value,
+          followup_day3_enabled: document.getElementById("set-followup-d3").checked ? "true" : "false",
+          followup_day7_enabled: document.getElementById("set-followup-d7").checked ? "true" : "false",
+          followup_day12_enabled: document.getElementById("set-followup-d12").checked ? "true" : "false",
           archive_after_day12_days: document.getElementById("set-archive-days").value,
           opt_out_footer: document.getElementById("set-optout").value,
           reply_notify_enabled: document.getElementById("set-notify-enabled").checked ? "true" : "false",
