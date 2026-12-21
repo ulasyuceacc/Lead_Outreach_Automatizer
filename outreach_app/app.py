@@ -742,7 +742,7 @@ def list_tracking(
     elif stage != "all":
         query = query.filter(OutreachCampaign.stage == stage)
     elif not include_archived:
-        query = query.filter(OutreachCampaign.stage != "arsivlendi")
+        query = query.filter(OutreachCampaign.stage.notin_(("arsivlendi", "bounce")))
 
     if q.strip():
         like = f"%{q.strip()}%"

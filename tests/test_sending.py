@@ -124,3 +124,44 @@ def test_normal_calendar_is_unchanged(db, make):
     camp = make.campaign(make.account(), day=3, days_ago=7)
     make.draft(camp, 3, status="sent", sent_at=utcnow() - timedelta(days=4))
     assert ss.generate_due_followup_drafts_and_archive(db)["drafts_created"] == 1
+
+
+def test_domain_cooldown_blocks_recent_corporate_domain_only(db, make):
+    acc = make.account()
+    c_corp = make.campaign(acc, day=1, days_ago=1, contact_email="akin@temesist.com")
+    make.draft(c_corp, 3, status="sent", sent_at=utcnow() - timedelta(minutes=30))
+    c_free = make.campaign(acc, day=1, days_ago=1, contact_email="someone@gmail.com")
+    make.draft(c_free, 3, status="sent", sent_at=utcnow() - timedelta(minutes=5))
+
+    now = utcnow()
+    assert ss._is_domain_cooling_down(db, "mehmet@temesist.com", 180 * 60, now) is True
+    assert ss._is_domain_cooling_down(db, "mehmet@temesist.com", 10 * 60, now) is False
+    assert ss._is_domain_cooling_down(db, "other@gmail.com", 180 * 60, now) is False
+    assert ss._is_domain_cooling_down(db, "mehmet@temesist.com", 0, now) is False
+
+
+def test_auto_send_skips_same_domain_and_picks_other_company(db, make, outbox, monkeypatch):
+    from outreach_app.services.settings_service import set_setting
+
+    monkeypatch.setattr(ss, "sync_account_inbox", lambda *a, **kw: None)
+    monkeypatch.setattr(ss, "is_within_business_hours", lambda *a, **kw: True)
+    set_setting(db, "auto_send_enabled", "true")
+    set_setting(db, "same_domain_cooldown_minutes", "180")
+    set_setting(db, "min_jitter_seconds", "10")
+    set_setting(db, "max_jitter_seconds", "10")
+
+    acc1 = make.account()
+    acc2 = make.account()
+    c1 = make.campaign(acc1, day=1, days_ago=4, contact_email="akin.gur@temesist.com")
+    c2 = make.campaign(acc2, day=1, days_ago=4, contact_email="mehmet.macit@temesist.com")
+    c3 = make.campaign(acc2, day=1, days_ago=4, contact_email="ali@otherco.com.tr")
+    make.draft(c1, 3, scheduled_for=utcnow() - timedelta(hours=2))
+    d2 = make.draft(c2, 3, scheduled_for=utcnow() - timedelta(hours=2))
+    d3 = make.draft(c3, 3, scheduled_for=utcnow() - timedelta(hours=1))
+
+    res = ss.run_periodic_tick(db)
+    db.expire_all()
+    assert res["auto_sent"] == 2
+    assert set(outbox) == {"akin.gur@temesist.com", "ali@otherco.com.tr"}
+    assert d2.status == "draft"
+    assert d3.status == "sent"

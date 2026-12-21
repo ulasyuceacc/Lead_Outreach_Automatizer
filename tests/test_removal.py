@@ -134,3 +134,40 @@ def test_orphan_links_are_cleared(db, make):
     db.expire_all()
     assert msg.campaign_id is None and camp.ab_test_id is None
     assert repair_orphan_links(db) == 0
+
+
+def test_bounce_stops_sequence_and_hides_from_default_tracking(client, db, make):
+    from datetime import datetime, timezone
+    from outreach_app.services.email_service import _process_incoming_message
+
+    acc = make.account()
+    camp = make.campaign(acc, day=1, days_ago=3, contact_email="Bounced.User@example.com")
+    d_draft = make.draft(camp, step_day=3, status="draft")
+    d_failed = make.draft(camp, step_day=7, status="failed")
+
+    stored = _process_incoming_message(
+        db,
+        acc,
+        external_id="bounce-1",
+        thread_id="unrelated-thread",
+        message_id_header="<bounce-1@googlemail.com>",
+        from_email="mailer-daemon@googlemail.com",
+        from_name="Mail Delivery Subsystem",
+        to_email=acc.email,
+        subject="Delivery Status Notification (Failure)",
+        snippet="Message blocked",
+        body_text="Your message to bounced.user@example.com has been blocked.\n550 Message rejected due to user rules.",
+        received_at=datetime.now(timezone.utc),
+        headers={},
+    )
+    db.commit()
+    assert stored is True
+    db.expire_all()
+    assert camp.sequence_status == "bounced"
+    assert camp.stage == "bounce"
+    assert camp.next_step_at is None
+    assert d_draft.status == "cancelled"
+    assert d_failed.status == "cancelled"
+    assert [r["id"] for r in client.get("/api/tracking").json()] == []
+    assert [r["id"] for r in client.get("/api/tracking?stages=bounce").json()] == [camp.id]
+    assert [r["id"] for r in client.get("/api/tracking?include_archived=true").json()] == [camp.id]

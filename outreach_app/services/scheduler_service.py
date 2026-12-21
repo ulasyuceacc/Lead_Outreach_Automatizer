@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import func, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from ..models import AbTest, DraftMessage, EmailAccount, Lead, OutreachCampaign, SectorTemplate
@@ -41,11 +41,24 @@ UNCERTAIN_PREFIX = "BELİRSİZ: "  # failed drafts that may have been delivered 
 ACCOUNT_HOLD_SECONDS = 30 * 60
 
 
-def _next_step_day(current_day: int) -> int | None:
+def enabled_followup_days(settings: dict[str, str] | None = None) -> set[int]:
+    """Return enabled sequence days (Day 1 is always enabled; Day 3/7/12 are configurable in Settings)."""
+    s = settings or {}
+    days = {1}
+    if s.get("followup_day3_enabled", "true").lower() == "true":
+        days.add(3)
+    if s.get("followup_day7_enabled", "true").lower() == "true":
+        days.add(7)
+    if s.get("followup_day12_enabled", "true").lower() == "true":
+        days.add(12)
+    return days
+
+
+def _next_step_day(current_day: int, enabled_days: set[int] | None = None) -> int | None:
     if current_day <= 0:
         return 1
     for d in STEP_SEQUENCE:
-        if d > current_day:
+        if d > current_day and (enabled_days is None or d in enabled_days):
             return d
     return None
 
@@ -78,14 +91,16 @@ def last_sequence_send_at(db: Session, campaign_id: int) -> datetime | None:
 
 def schedule_next_step(db: Session, camp: OutreachCampaign) -> None:
     """Recompute next_step_at from the campaign's current step (after a skip or a reactivation)."""
-    nxt = _next_step_day(camp.current_step_day)
+    settings = get_all_settings(db)
+    nxt = _next_step_day(camp.current_step_day, enabled_followup_days(settings))
     if nxt == 1:
         camp.next_step_at = datetime.now(timezone.utc)
     elif nxt:
         camp.next_step_at = followup_due_at(camp, nxt, last_sequence_send_at(db, camp.id))
     else:
-        wait_days = int(get_all_settings(db).get("archive_after_day12_days", "3") or 3)
-        camp.next_step_at = (_utc(camp.day12_sent_at) or datetime.now(timezone.utc)) + timedelta(days=wait_days)
+        wait_days = int(settings.get("archive_after_day12_days", "3") or 3)
+        base_dt = _utc(camp.day12_sent_at) or last_sequence_send_at(db, camp.id) or datetime.now(timezone.utc)
+        camp.next_step_at = base_dt + timedelta(days=wait_days)
 
 
 def reactivate_sequence(db: Session, camp: OutreachCampaign) -> None:
@@ -494,6 +509,7 @@ def generate_due_followup_drafts_and_archive(db: Session) -> dict[str, int]:
     now = datetime.now(timezone.utc)
     settings = get_all_settings(db)
     archive_wait_days = int(settings.get("archive_after_day12_days", "3") or 3)
+    enabled_days = enabled_followup_days(settings)
 
     active_campaigns = (
         db.query(OutreachCampaign)
@@ -509,25 +525,34 @@ def generate_due_followup_drafts_and_archive(db: Session) -> dict[str, int]:
     archived_count = 0
 
     for camp in active_campaigns:
-        # Case A: Day 12 already sent -> check auto-archive after +3 days
-        if camp.current_step_day >= 12:
+        next_day = _next_step_day(camp.current_step_day, enabled_days)
+
+        # Case A: No remaining enabled follow-up steps -> check auto-archive after archive_wait_days
+        if next_day is None:
+            if camp.current_step_day <= 0 or not camp.day1_sent_at:
+                continue
             d12 = _utc(camp.day12_sent_at)
-            # Day 12 skipped by the user: next_step_at holds the archive date
+            # Day 12 skipped or disabled: next_step_at holds the archive date (or compute from last send)
             archive_at = d12 + timedelta(days=archive_wait_days) if d12 else _utc(camp.next_step_at)
+            if not archive_at:
+                base_dt = last_sequence_send_at(db, camp.id) or _utc(camp.day1_sent_at) or now
+                archive_at = base_dt + timedelta(days=archive_wait_days)
+                camp.next_step_at = archive_at
             if archive_at and now >= archive_at:
                 camp.stage = "arsivlendi"
                 camp.sequence_status = "archived"
                 camp.next_step_at = None
-                camp.notes = (
-                    (camp.notes + "\n" if camp.notes else "")
-                    + f"[OTO-ARŞİV] 12. gün takibinden {archive_wait_days} gün sonra yanıt gelmedi."
+                reason_label = (
+                    f"12. gün takibinden {archive_wait_days} gün sonra yanıt gelmedi."
+                    if camp.current_step_day >= 12
+                    else f"{camp.current_step_day}. gün sonrası aktif takip adımı kalmadığı için {archive_wait_days} gün sonra arşivlendi."
                 )
+                camp.notes = (camp.notes + "\n" if camp.notes else "") + f"[OTO-ARŞİV] {reason_label}"
                 archived_count += 1
             continue
 
-        # Case B: Check if next follow-up (Day 3, 7, 12) is due
-        next_day = _next_step_day(camp.current_step_day)
-        if not next_day or next_day == 1:
+        # Case B: Check if next enabled follow-up (Day 3, 7, 12) is due
+        if next_day == 1:
             continue
         if not camp.day1_sent_at:
             continue
@@ -604,6 +629,61 @@ def count_day1_sent_today(db: Session, account_id: int) -> int:
         if dt.astimezone(timezone(timedelta(hours=3))).strftime("%Y-%m-%d") == today:
             cnt += 1
     return cnt
+
+
+FREE_MAIL_DOMAINS = frozenset({
+    "gmail.com", "googlemail.com", "hotmail.com", "hotmail.com.tr",
+    "outlook.com", "outlook.com.tr", "live.com", "msn.com",
+    "yahoo.com", "yahoo.com.tr", "yandex.com", "yandex.com.tr",
+    "icloud.com", "me.com", "mail.com", "gmx.com", "proton.me", "protonmail.com",
+})
+
+
+def email_domain(email: str | None) -> str:
+    if not email or "@" not in email:
+        return ""
+    return email.strip().lower().rsplit("@", 1)[-1]
+
+
+def _domain_cooldown_seconds(settings: dict[str, str]) -> int:
+    try:
+        mins = int(settings.get("same_domain_cooldown_minutes", "180") or 0)
+    except ValueError:
+        mins = 180
+    return max(0, mins * 60)
+
+
+def _is_domain_cooling_down(
+    db: Session, to_email: str | None, cooldown_seconds: int, now: datetime
+) -> bool:
+    """True when another email was sent (or is being sent) to the same corporate domain recently."""
+    if cooldown_seconds <= 0:
+        return False
+    dom = email_domain(to_email)
+    if not dom or dom in FREE_MAIL_DOMAINS:
+        return False
+    cutoff = now - timedelta(seconds=cooldown_seconds)
+    recent = (
+        db.query(DraftMessage.id)
+        .filter(
+            or_(
+                DraftMessage.status == "sending",
+                and_(DraftMessage.status == "sent", DraftMessage.sent_at >= cutoff),
+            ),
+            DraftMessage.to_email.ilike(f"%@{dom}"),
+        )
+        .first()
+    )
+    return recent is not None
+
+
+def _first_domain_ready_draft(
+    db: Session, candidates: list[DraftMessage], cooldown_seconds: int, now: datetime
+) -> DraftMessage | None:
+    for cand in candidates:
+        if not _is_domain_cooling_down(db, cand.to_email, cooldown_seconds, now):
+            return cand
+    return None
 
 
 def _sequence_stopped(campaign: OutreachCampaign) -> bool:
@@ -840,6 +920,7 @@ def get_auto_send_status(db: Session) -> dict[str, Any]:
     new_limit = int(settings.get("daily_new_leads_limit", "3") or 3)
     min_j = int(settings.get("min_jitter_seconds", "180") or 180)
 
+    enabled_followups = [d for d in enabled_followup_days(settings) if d > 1]
     accounts = db.query(EmailAccount).filter(EmailAccount.is_active == True).all()  # noqa: E712
     sent_today = 0
     followup_sendable = 0
@@ -850,12 +931,18 @@ def get_auto_send_status(db: Session) -> dict[str, Any]:
         sent_today += acc.sent_today
         total_left = max(0, acc.daily_limit - acc.sent_today)
         day1_left = max(0, new_limit - count_day1_sent_today(db, acc.id))
-        due_followups = db.query(DraftMessage).filter(
-            DraftMessage.status == "draft",
-            DraftMessage.account_id == acc.id,
-            DraftMessage.step_day > 1,
-            DraftMessage.scheduled_for <= now,
-        ).count()
+        due_followups = (
+            db.query(DraftMessage)
+            .filter(
+                DraftMessage.status == "draft",
+                DraftMessage.account_id == acc.id,
+                DraftMessage.step_day.in_(enabled_followups),
+                DraftMessage.scheduled_for <= now,
+            )
+            .count()
+            if enabled_followups
+            else 0
+        )
         f_send = min(total_left, due_followups)
         d1_cap = min(total_left - f_send, day1_left)
         followup_sendable += f_send
@@ -958,6 +1045,7 @@ def run_periodic_tick(db: Session) -> dict[str, Any]:
         min_j = int(settings.get("min_jitter_seconds", "180") or 180)
         max_j = int(settings.get("max_jitter_seconds", "420") or 420)
         required_gap = random.randint(min(min_j, max_j), max(min_j, max_j))
+        domain_cooldown = _domain_cooldown_seconds(settings)
 
         for acc in db.query(EmailAccount).filter(EmailAccount.is_active == True).all():  # noqa: E712
             if acc.sent_today >= acc.daily_limit or account_hold_seconds(acc.id):
@@ -968,23 +1056,29 @@ def run_periodic_tick(db: Session) -> dict[str, Any]:
             if last_send and (now - last_send).total_seconds() < required_gap:
                 continue
 
-            # Prioritize follow-ups (Day 3/7/12) first, then Day 1 new addresses up to daily_new_leads_limit
+            # Prioritize enabled follow-ups (Day 3/7/12) first, then Day 1 new addresses up to daily_new_leads_limit
             new_limit = int(settings.get("daily_new_leads_limit", "3") or 3)
             day1_sent = count_day1_sent_today(db, acc.id)
+            enabled_followups = [d for d in enabled_followup_days(settings) if d > 1]
+            tick_now = datetime.now(timezone.utc)
 
-            next_draft = (
+            followup_candidates = (
                 db.query(DraftMessage)
                 .filter(
                     DraftMessage.status == "draft",
                     DraftMessage.account_id == acc.id,
-                    DraftMessage.step_day > 1,
+                    DraftMessage.step_day.in_(enabled_followups),
                     DraftMessage.scheduled_for <= now,
                 )
                 .order_by(DraftMessage.scheduled_for.asc(), DraftMessage.id.asc())
-                .first()
+                .limit(50)
+                .all()
+                if enabled_followups
+                else []
             )
+            next_draft = _first_domain_ready_draft(db, followup_candidates, domain_cooldown, tick_now)
             if not next_draft and day1_sent < new_limit:
-                next_draft = (
+                day1_candidates = (
                     db.query(DraftMessage)
                     .filter(
                         DraftMessage.status == "draft",
@@ -993,11 +1087,13 @@ def run_periodic_tick(db: Session) -> dict[str, Any]:
                         DraftMessage.scheduled_for <= now,
                     )
                     .order_by(DraftMessage.scheduled_for.asc(), DraftMessage.id.asc())
-                    .first()
+                    .limit(50)
+                    .all()
                 )
+                next_draft = _first_domain_ready_draft(db, day1_candidates, domain_cooldown, tick_now)
             if not next_draft and day1_sent < new_limit:
                 # Borrow an unsent Day-1 draft (no thread yet) from another account's queue
-                next_draft = (
+                borrow_candidates = (
                     db.query(DraftMessage)
                     .join(OutreachCampaign, OutreachCampaign.id == DraftMessage.campaign_id)
                     .filter(
@@ -1007,8 +1103,10 @@ def run_periodic_tick(db: Session) -> dict[str, Any]:
                         or_(OutreachCampaign.gmail_thread_id.is_(None), OutreachCampaign.gmail_thread_id == ""),
                     )
                     .order_by(DraftMessage.scheduled_for.asc(), DraftMessage.id.asc())
-                    .first()
+                    .limit(50)
+                    .all()
                 )
+                next_draft = _first_domain_ready_draft(db, borrow_candidates, domain_cooldown, tick_now)
                 if next_draft:
                     _reassign_day1_draft(db, next_draft, acc)
                     db.commit()
@@ -1080,6 +1178,7 @@ def start_bulk_send_job(db: Session, draft_ids: list[int]) -> dict[str, Any]:
     settings = get_all_settings(db)
     min_j = max(5, int(settings.get("min_jitter_seconds", "180") or 180))
     max_j = max(min_j, int(settings.get("max_jitter_seconds", "420") or 420))
+    domain_cooldown = _domain_cooldown_seconds(settings)
 
     with _bulk_lock:
         _bulk_state.update(
@@ -1120,18 +1219,23 @@ def start_bulk_send_job(db: Session, draft_ids: list[int]) -> dict[str, Any]:
                             _bulk_state["processed"] += 1
                         continue
 
-                    # Pick an account that is ready or wait minimal time across accounts
+                    # Pick an account AND domain that is ready, or wait minimal time across accounts
                     now_ts = time.time()
+                    now_utc = datetime.now(timezone.utc)
                     acc_id = draft.account_id or 0
                     next_ok = per_account_next_allowed.get(acc_id, 0.0)
+                    dom_cooling = _is_domain_cooling_down(bg_db, draft.to_email, domain_cooldown, now_utc)
 
-                    # If this draft's account is cooling down, check if we can either wait or pick an earlier draft
-                    if next_ok > now_ts and len(remaining) > 1:
-                        # Look ahead for a draft whose account is already ready
+                    # If this draft's account or company domain is cooling down, look ahead for a ready draft
+                    if (next_ok > now_ts or dom_cooling) and len(remaining) > 1:
                         found_idx = None
                         for idx, cand_id in enumerate(remaining):
                             cd = bg_db.query(DraftMessage).filter(DraftMessage.id == cand_id).first()
-                            if cd and per_account_next_allowed.get(cd.account_id or 0, 0.0) <= now_ts:
+                            if (
+                                cd
+                                and per_account_next_allowed.get(cd.account_id or 0, 0.0) <= now_ts
+                                and not _is_domain_cooling_down(bg_db, cd.to_email, domain_cooldown, now_utc)
+                            ):
                                 found_idx = idx
                                 break
                         if found_idx is not None:
@@ -1140,6 +1244,18 @@ def start_bulk_send_job(db: Session, draft_ids: list[int]) -> dict[str, Any]:
                             draft = bg_db.query(DraftMessage).filter(DraftMessage.id == did).first()
                             acc_id = (draft.account_id if draft else 0) or 0
                             next_ok = per_account_next_allowed.get(acc_id, 0.0)
+                            dom_cooling = _is_domain_cooling_down(bg_db, draft.to_email if draft else "", domain_cooldown, now_utc)
+
+                    if dom_cooling:
+                        remaining.pop(0)
+                        with _bulk_lock:
+                            _bulk_state["processed"] += 1
+                            _bulk_state["failed"] += 1
+                            _bulk_state["last_error"] = (
+                                "Aynı şirket alan adına yakın zamanda e-posta gönderildiği için bekletildi; "
+                                "taslak kuyrukta kaldı."
+                            )
+                        continue
 
                     # Stagger even between different accounts (12-28s) after the first email
                     wait_sec = 0
