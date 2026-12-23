@@ -79,10 +79,41 @@ def test_raising_target_continues_finished_test(client, db, make, ab):
     assert (t.status, t.completed_at, other.status) == ("active", None, "paused")
 
 
-def test_delete_clears_references_and_bad_status_is_rejected(client, db, make, ab):
+def test_delete_removes_unsent_drafts_and_clears_sent_references(client, db, make, ab):
     t = ab()
-    d = queue(make, 1, ab_test_id=t.id, ab_variant="A")[0]
+    unsent = queue(make, 2, ab_test_id=t.id, ab_variant="A", status="draft")
+    sent = queue(make, 1, ab_test_id=t.id, ab_variant="B", status="sent")[0]
+    unsent_ids = [d.id for d in unsent]
     assert client.patch(f"/api/ab-tests/{t.id}", json={"status": "bogus"}).status_code == 400
-    assert client.delete(f"/api/ab-tests/{t.id}").status_code == 200
+    r = client.delete(f"/api/ab-tests/{t.id}")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["deleted_drafts"] == 2
+    assert body["campaigns_cleaned"] == 2
     db.expire_all()
-    assert d.ab_test_id is None and not d.ab_variant
+    assert db.query(DraftMessage).filter(DraftMessage.id.in_(unsent_ids)).count() == 0
+    assert sent.ab_test_id is None and not sent.ab_variant
+
+
+def test_create_ab_test_replaces_unassigned_queued_drafts(client, db, make):
+    drafts = queue(make, 4)
+    edited = drafts[0]
+    client.patch(f"/api/drafts/{edited.id}", json={"subject": edited.subject, "body": "custom"})
+    r = client.post("/api/ab-tests", json={
+        "name": "Yeni Test",
+        "sector_key": "all",
+        "target_total_sends": 10,
+        "subject_a": "Subj A",
+        "body_a": "Body A",
+        "subject_b": "Subj B",
+        "body_b": "Body B",
+    })
+    assert r.status_code == 200
+    data = r.json()
+    assert data["synced_drafts"] == 3
+    assert data["protected_drafts"] == 1
+    db.expire_all()
+    assert edited.ab_test_id is None and edited.body == "custom"
+    for d in drafts[1:]:
+        assert d.ab_test_id == data["id"]
+        assert d.ab_variant in ("A", "B")

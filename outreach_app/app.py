@@ -2148,9 +2148,14 @@ def api_create_ab_test(payload: AbTestCreate, db: Session = Depends(get_db)):
         body_b=payload.body_b.strip(),
     )
     db.add(t)
+    db.flush()
+    synced = sync_ab_test_queued_drafts(db, t)
     db.commit()
     db.refresh(t)
-    return _compute_ab_test_stats(db, t)
+    res = _compute_ab_test_stats(db, t)
+    res["synced_drafts"] = synced["updated"]
+    res["protected_drafts"] = synced["protected"]
+    return res
 
 
 def _ab_text_locked(db: Session, test_id: int) -> bool:
@@ -2226,14 +2231,31 @@ def api_delete_ab_test(test_id: int, db: Session = Depends(get_db)):
     t = db.query(AbTest).filter(AbTest.id == test_id).first()
     if not t:
         raise HTTPException(status_code=404, detail="A/B testi bulunamadı.")
-    # SQLite may give the next test the same id: leave no reference behind
+    # Delete unsent Day 1 drafts linked to this A/B test (and clean up unmailed campaigns/leads).
+    # Sent, sending, or failed drafts are preserved with their A/B references cleared.
+    unsent_drafts = (
+        db.query(DraftMessage)
+        .filter(
+            DraftMessage.ab_test_id == test_id,
+            DraftMessage.step_day == 1,
+            DraftMessage.status == "draft",
+        )
+        .all()
+    )
+    discarded = _discard_drafts(db, unsent_drafts, clean_campaign=False)
+    # SQLite may give the next test the same id: leave no reference behind on remaining rows
     for model in (DraftMessage, OutreachCampaign):
         db.query(model).filter(model.ab_test_id == test_id).update(
             {"ab_test_id": None, "ab_variant": ""}, synchronize_session=False
         )
     db.delete(t)
     db.commit()
-    return {"ok": True}
+    return {
+        "ok": True,
+        "deleted_drafts": discarded["deleted"],
+        "campaigns_cleaned": discarded["campaigns_cleaned"],
+        "busy": discarded["busy"],
+    }
 
 
 @app.post("/api/ab-tests/{test_id}/apply-winner")

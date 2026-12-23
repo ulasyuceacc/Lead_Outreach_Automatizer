@@ -2276,10 +2276,11 @@
       } catch (e) { toast(e.message, true); return; }
       cancelEditAbTest();
     } else {
-      await api("/api/ab-tests", {
+      const res = await api("/api/ab-tests", {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
       });
-      toast(`A/B testi başlatıldı (${payload.target_total_sends} e-posta hedefi).`);
+      const extra = res.synced_drafts ? ` (${res.synced_drafts} bekleyen taslak bu teste göre yeniden oluşturuldu)` : "";
+      toast(`A/B testi başlatıldı (${payload.target_total_sends} e-posta hedefi)${extra}.`);
     }
     loadAbTests();
   }
@@ -2292,8 +2293,10 @@
   }
 
   async function deleteAbTest(id) {
-    if (!confirm("Bu A/B testini silmek istiyor musunuz?")) return;
-    await api(`/api/ab-tests/${id}`, { method: "DELETE" });
+    if (!confirm("Bu A/B testini silmek istiyor musunuz? Gönderilmemiş bağlı taslaklar da silinecek.")) return;
+    const res = await api(`/api/ab-tests/${id}`, { method: "DELETE" });
+    const extra = res.deleted_drafts ? ` (${res.deleted_drafts} bekleyen taslak silindi)` : "";
+    toast(`A/B testi silindi${extra}.`);
     loadAbTests();
   }
 
