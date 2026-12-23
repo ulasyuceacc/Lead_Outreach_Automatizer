@@ -91,7 +91,7 @@ Lead_Outreach_Automatizer/
         ├── scheduler_service.py      # Day 1/3/7/12 follow-up generator, sticky sender/thread, auto-rebalance, random-jitter bulk sender
         ├── import_service.py         # CSV/XLSX lead importer with generic-email filtering & MV cache lookup
         ├── verifier_service.py       # 8-thread MillionVerifier v3 client with permanent `VerifiedEmailCache`
-        └── ai_service.py             # Optional 1-click Gemini (`gemini-4-hydrogen`) draft personalizer
+        └── ai_service.py             # Optional 1-click Gemini (`gemini-helium`) draft personalizer
 ```
 
 ---

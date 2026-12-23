@@ -44,7 +44,7 @@ def personalize_draft_with_gemini(
         "Sadece kişiselleştirilmiş e-posta gövdesini döndür (başka açıklama veya markdown ekleme)."
     )
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key={api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-helium:generateContent?key={api_key}"
     resp = requests.post(
         url,
         json={"contents": [{"parts": [{"text": prompt}]}]},
