@@ -119,6 +119,8 @@ def _run_sqlite_migrations() -> None:
         inbox_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(inbox_messages)")).fetchall()}
         if "is_discarded" not in inbox_cols:
             conn.execute(text("ALTER TABLE inbox_messages ADD COLUMN is_discarded BOOLEAN NOT NULL DEFAULT 0"))
+        if "is_starred" not in inbox_cols:
+            conn.execute(text("ALTER TABLE inbox_messages ADD COLUMN is_starred BOOLEAN NOT NULL DEFAULT 0"))
 
 
 @asynccontextmanager
@@ -1408,7 +1410,7 @@ def list_inbox(
             )
         )
 
-    rows = query.order_by(InboxMessage.received_at.desc()).limit(200).all()
+    rows = query.order_by(InboxMessage.is_starred.desc(), InboxMessage.received_at.desc()).limit(200).all()
     acc_map = {a.id: a.email for a in db.query(EmailAccount).all()}
     return [_inbox_row(m, acc_map) for m in rows]
 
@@ -1432,6 +1434,7 @@ def _inbox_row(m: InboxMessage, acc_map: dict[int, str]) -> dict:
         "is_campaign_reply": m.is_campaign_reply,
         "is_bounce": m.is_bounce,
         "is_auto_reply": m.is_auto_reply,
+        "is_starred": bool(m.is_starred),
     }
 
 
@@ -1508,9 +1511,10 @@ def list_conversations(
                 "last_is_outbound": bool(last.is_outbound),
                 "message_count": len(msgs),
                 "unread_count": sum(1 for m in msgs if not m.is_read and not m.is_outbound),
+                "is_starred": any(m.is_starred for m in msgs),
             }
         )
-    out.sort(key=lambda x: x["last_at"] or "", reverse=True)
+    out.sort(key=lambda x: (0 if x["is_starred"] else 1, -(datetime.fromisoformat(x["last_at"]).timestamp() if x["last_at"] else 0)))
     return out
 
 
@@ -1579,6 +1583,37 @@ def mark_conversation_read(ids: list[int] = Body(..., embed=True), db: Session =
         )
         db.commit()
     return {"ok": True}
+
+
+@app.post("/api/inbox/conversation/star")
+def toggle_conversation_star(
+    payload: dict = Body(...),
+    db: Session = Depends(get_db),
+):
+    campaign_id = payload.get("campaign_id")
+    msg_id = payload.get("msg_id")
+    desired = payload.get("starred")
+    if campaign_id:
+        q = db.query(InboxMessage).filter(
+            InboxMessage.campaign_id == int(campaign_id),
+            InboxMessage.is_discarded == False,  # noqa: E712
+        )
+        rows = q.all()
+        if not rows:
+            raise HTTPException(status_code=404, detail="Konuşma bulunamadı.")
+        new_val = (not any(m.is_starred for m in rows)) if desired is None else bool(desired)
+        q.update({"is_starred": new_val}, synchronize_session=False)
+        db.commit()
+        return {"ok": True, "is_starred": new_val}
+    if msg_id:
+        m = db.query(InboxMessage).filter(InboxMessage.id == int(msg_id)).first()
+        if not m:
+            raise HTTPException(status_code=404, detail="Mesaj bulunamadı.")
+        new_val = (not bool(m.is_starred)) if desired is None else bool(desired)
+        m.is_starred = new_val
+        db.commit()
+        return {"ok": True, "is_starred": new_val}
+    raise HTTPException(status_code=400, detail="campaign_id veya msg_id gerekli.")
 
 
 @app.post("/api/inbox/sync-all")
