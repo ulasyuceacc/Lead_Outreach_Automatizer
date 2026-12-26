@@ -826,10 +826,12 @@ def create_manual_tracking(payload: ManualCampaignCreate, db: Session = Depends(
     if payload.next_step_at:
         try:
             ns = datetime.fromisoformat(payload.next_step_at)
-            if ns.tzinfo is None:
-                ns = ns.replace(tzinfo=timezone.utc)
         except Exception:
             ns = datetime.now(timezone.utc)
+        if ns.year < 2000 or ns.year > 2100:
+            raise HTTPException(status_code=400, detail="Geçerli bir yıl seçin (2000–2100).")
+        if ns.tzinfo is None:
+            ns = ns.replace(tzinfo=timezone.utc)
     c = OutreachCampaign(
         contact_name=payload.contact_name.strip(),
         company_name=payload.company_name.strip(),
@@ -886,7 +888,12 @@ def update_tracking(campaign_id: int, payload: CampaignUpdate, db: Session = Dep
         if payload.next_step_at == "":
             c.next_step_at = None
         else:
-            dt = datetime.fromisoformat(payload.next_step_at)
+            try:
+                dt = datetime.fromisoformat(payload.next_step_at)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Geçersiz tarih formatı.")
+            if dt.year < 2000 or dt.year > 2100:
+                raise HTTPException(status_code=400, detail="Geçerli bir yıl seçin (2000–2100).")
             c.next_step_at = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
     if payload.sequence_status is not None:
         c.sequence_status = payload.sequence_status

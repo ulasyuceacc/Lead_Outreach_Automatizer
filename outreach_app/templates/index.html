@@ -4,8 +4,18 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Lead_Outreach_Automatizer</title>
+  <script>
+    (function() {
+      try {
+        if (localStorage.getItem("outreach_theme") === "light") {
+          document.documentElement.setAttribute("data-theme", "light");
+        }
+      } catch (e) {}
+    })();
+  </script>
   <style>
     :root {
+      color-scheme: dark;
       --bg: #0f172a;
       --panel: #1e293b;
       --panel-2: #162032;
@@ -20,6 +30,60 @@
       --red-bg: rgba(239, 68, 68, 0.16);
       --red-border: rgba(239, 68, 68, 0.55);
     }
+    [data-theme="light"] {
+      color-scheme: light;
+      --bg: #f1f5f9;
+      --panel: #ffffff;
+      --panel-2: #f8fafc;
+      --border: #cbd5e1;
+      --text: #0f172a;
+      --muted: #475569;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --green: #059669;
+      --amber: #d97706;
+      --red: #dc2626;
+      --red-bg: rgba(220, 38, 38, 0.08);
+      --red-border: rgba(220, 38, 38, 0.35);
+    }
+    [data-theme="light"] .kpi.danger { color: #b91c1c; }
+    [data-theme="light"] .kpi.success { color: #047857; border-color: rgba(5,150,105,.4); background: rgba(5,150,105,.08); }
+    [data-theme="light"] .toggle-pill.on { color: #047857; background: rgba(5,150,105,.12); }
+    [data-theme="light"] .toggle-pill.off { color: #b45309; background: rgba(217,119,6,.1); }
+    [data-theme="light"] .nav-btn:hover { background: rgba(15,23,42,.05); }
+    [data-theme="light"] .nav-btn.active { color: #1d4ed8; background: rgba(37,99,235,.12); border-color: rgba(37,99,235,.35); }
+    [data-theme="light"] .badge { background: #e2e8f0; color: #334155; }
+    [data-theme="light"] .badge.red { background: var(--red); color: #fff; }
+    [data-theme="light"] .badge.green { background: rgba(5,150,105,.14); color: #047857; border-color: rgba(5,150,105,.35); }
+    [data-theme="light"] .badge.amber { background: rgba(217,119,6,.14); color: #b45309; border-color: rgba(217,119,6,.35); }
+    [data-theme="light"] .badge.blue { background: rgba(37,99,235,.12); color: #1d4ed8; border-color: rgba(37,99,235,.35); }
+    [data-theme="light"] .btn.secondary { background: #e2e8f0; color: #0f172a; }
+    [data-theme="light"] .btn.secondary:hover { background: #cbd5e1; }
+    [data-theme="light"] .btn.green { color: #fff; }
+    [data-theme="light"] .digest .chip.err b { color: #dc2626; }
+    [data-theme="light"] #sent-table tbody tr.sent-row:hover td { background: rgba(15,23,42,.04); }
+    [data-theme="light"] .toast { background: #ffffff; color: #0f172a; box-shadow: 0 10px 30px rgba(15,23,42,.18); }
+    [data-theme="light"] .var-chip { background: #f1f5f9; color: #0f172a; }
+    [data-theme="light"] .trk-cal-popover { box-shadow: 0 14px 36px rgba(15,23,42,.18); }
+    [data-theme="light"] .trk-cal-day.today { color: #1d4ed8; }
+    [data-theme="light"] .trk-cal-day.other { color: #94a3b8; }
+    [data-theme="light"] .trk-cal-quick button.clear { color: #dc2626; border-color: rgba(220,38,38,.35); }
+    [data-theme="light"] .conv-msg.out { background: rgba(37,99,235,.07); border-color: rgba(37,99,235,.28); }
+    [data-theme="light"] .modal-bg { background: rgba(15,23,42,.45); }
+    [data-theme="light"] [style*="color:#fcd34d"], [data-theme="light"] [style*="color: #fcd34d"] { color: #b45309 !important; }
+    [data-theme="light"] [style*="color:#fca5a5"], [data-theme="light"] [style*="color: #fca5a5"] { color: #dc2626 !important; }
+    .theme-toggle {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 32px; height: 32px; border-radius: 8px; padding: 0;
+      background: var(--panel); color: var(--text); border: 1px solid var(--border);
+      cursor: pointer; transition: background .15s, border-color .15s, color .15s;
+      flex-shrink: 0;
+    }
+    .theme-toggle:hover { border-color: var(--accent); background: rgba(59,130,246,.12); }
+    .theme-toggle svg { width: 17px; height: 17px; display: block; }
+    .theme-toggle .icon-moon { display: none; }
+    [data-theme="light"] .theme-toggle .icon-sun { display: none; }
+    [data-theme="light"] .theme-toggle .icon-moon { display: block; }
     * { box-sizing: border-box; }
     body {
       margin: 0; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
@@ -209,12 +273,63 @@
       display: inline-block; padding: 2px 8px; margin: 2px; border-radius: 5px;
       background: #0f172a; border: 1px solid var(--border); font-family: monospace; font-size: 12px; cursor: pointer;
     }
+    .date-pick-btn {
+      width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 4px;
+      padding: 4px 6px; font-size: 11px; border-radius: 6px;
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      cursor: pointer; font-family: inherit; transition: border-color .15s, background .15s;
+    }
+    .date-pick-btn:hover { border-color: var(--accent); background: rgba(59,130,246,.08); }
+    .date-pick-btn.empty { color: var(--muted); }
+    .trk-cal-popover {
+      position: fixed; z-index: 400; width: 268px;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px; box-shadow: 0 14px 36px rgba(0,0,0,.6); display: none;
+    }
+    .trk-cal-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 8px;
+    }
+    .trk-cal-title { font-size: 13px; font-weight: 600; color: var(--text); }
+    .trk-cal-nav {
+      background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; width: 26px; height: 26px; cursor: pointer; font-size: 14px;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .trk-cal-nav:hover { border-color: var(--accent); background: rgba(59,130,246,.16); }
+    .trk-cal-dow, .trk-cal-grid {
+      display: grid; grid-template-columns: repeat(7, 1fr); gap: 3px; text-align: center;
+    }
+    .trk-cal-dow span { font-size: 10.5px; color: var(--muted); padding: 2px 0; font-weight: 600; }
+    .trk-cal-day {
+      border: 1px solid transparent; background: transparent; color: var(--text);
+      border-radius: 6px; padding: 5px 0; font-size: 12px; cursor: pointer; font-family: inherit;
+    }
+    .trk-cal-day:hover { background: rgba(59,130,246,.2); border-color: rgba(59,130,246,.4); }
+    .trk-cal-day.today { border-color: var(--accent); color: #93c5fd; font-weight: 700; }
+    .trk-cal-day.selected { background: var(--accent); color: #fff; font-weight: 700; border-color: var(--accent); }
+    .trk-cal-day.other { color: #475569; }
+    .trk-cal-quick {
+      display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; padding-top: 8px;
+      border-top: 1px solid var(--border);
+    }
+    .trk-cal-quick button {
+      flex: 1 1 auto; padding: 4px 6px; font-size: 11px; border-radius: 6px;
+      background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+      cursor: pointer; font-family: inherit;
+    }
+    .trk-cal-quick button:hover { border-color: var(--accent); background: rgba(59,130,246,.14); }
+    .trk-cal-quick button.clear { color: #fca5a5; border-color: rgba(239,68,68,.4); }
+    .trk-cal-quick button.clear:hover { background: var(--red-bg); }
   </style>
 </head>
 <body>
 
 <div class="topbar">
   <div class="brand">
+    <button type="button" id="theme-toggle" class="theme-toggle" onclick="toggleTheme()" title="Açık / Koyu Tema" aria-label="Temayı değiştir">
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+    </button>
     <span class="brand-dot"></span>
     Lead_Outreach_Automatizer
   </div>
@@ -376,15 +491,15 @@
       </div>
       <div class="day-bar">
         <span class="muted">Gün:</span>
-        <input type="date" id="draft-date" onchange="setDraftDay(this.value, 1)" title="Tek gün seç" />
+        <input type="date" id="draft-date" min="2020-01-01" max="2099-12-31" onchange="setDraftDay(this.value, 1)" title="Tek gün seç" />
         <button class="btn secondary sm" data-day="today" onclick="setDraftDay(trDateStr(0), 1)">Bugün</button>
         <button class="btn secondary sm" data-day="yesterday" onclick="setDraftDay(trDateStr(-1), 1)">Dün</button>
         <button class="btn secondary sm" data-day="week" onclick="setDraftDay(trDateStr(0), 7)">Son 7 Gün</button>
         <button class="btn secondary sm" data-day="month" onclick="setDraftDay(trDateStr(0), 30)">Son 30 Gün</button>
         <span class="muted" style="margin-left:8px;">Aralık:</span>
-        <input type="date" id="draft-from" title="Başlangıç tarihi" />
+        <input type="date" id="draft-from" min="2020-01-01" max="2099-12-31" title="Başlangıç tarihi" />
         <span class="muted">–</span>
-        <input type="date" id="draft-to" title="Bitiş tarihi" />
+        <input type="date" id="draft-to" min="2020-01-01" max="2099-12-31" title="Bitiş tarihi" />
         <button class="btn sm" onclick="applyDraftRange()">Aralığı Uygula</button>
         <span class="muted" id="draft-day-hint"></span>
       </div>
@@ -906,7 +1021,7 @@
         </select>
       </div>
       <label class="muted">Sonraki Adım Tarihi</label>
-      <input id="m-next" type="date" />
+      <input id="m-next" type="date" min="2020-01-01" max="2099-12-31" />
       <textarea id="m-notes" rows="3" placeholder="Notlar"></textarea>
       <div style="display:flex; gap:8px; justify-content:flex-end; margin-top:6px;">
         <button class="btn secondary sm" onclick="closeManualModal()">Vazgeç</button>
@@ -931,6 +1046,7 @@
 </div>
 
 <div class="toast" id="toast"></div>
+<div class="trk-cal-popover" id="trk-cal-popover" onclick="event.stopPropagation()"></div>
 
 <script>
   let state = {
@@ -1157,7 +1273,10 @@
           <td><select style="width:100%; padding:3px 4px; font-size:11px;" onchange="patchTracking(${r.id}, {stage: this.value})">${stageOpts}</select></td>
           <td>
             ${r.is_overdue ? `<span class="badge red" style="margin-bottom:2px;">SIRA GELDİ</span><br/>` : ""}
-            <input type="date" style="width:100%; padding:3px 4px; font-size:11px;" value="${dateVal}" onchange="patchTracking(${r.id}, {next_step_at: this.value})" />
+            <button type="button" class="date-pick-btn ${dateVal ? "" : "empty"}" onclick="openTrkCal(event, ${r.id}, '${dateVal}')" title="Sonraki adım tarihini seç veya temizle">
+              <span>${dateVal ? fmtTrShortDate(dateVal) : "Tarih seç"}</span>
+              <span aria-hidden="true">📅</span>
+            </button>
             ${waitLabel}
           </td>
           <td>
@@ -1179,6 +1298,112 @@
       loadTracking();
     } catch (e) { toast(e.message, true); }
   }
+
+  // --- TRACKING DATE PICKER POPOVER (TR) ---
+  const TR_MONTHS = ["Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"];
+  const TR_DOWS = ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"];
+  let _trkCal = { id: null, selected: "", viewYear: 2026, viewMonth: 0 };
+
+  function fmtTrShortDate(ymd) {
+    if (!ymd || ymd.length < 10) return "Tarih seç";
+    const [y, m, d] = ymd.slice(0, 10).split("-");
+    return `${d}.${m}.${y}`;
+  }
+
+  function openTrkCal(ev, id, currentYmd) {
+    ev.stopPropagation();
+    const pop = document.getElementById("trk-cal-popover");
+    const today = trDateStr(0);
+    const base = (currentYmd && /^20\d{2}-\d{2}-\d{2}$/.test(currentYmd)) ? currentYmd : today;
+    const [by, bm] = base.split("-").map(Number);
+    _trkCal = { id, selected: currentYmd || "", viewYear: by, viewMonth: bm - 1 };
+    renderTrkCal();
+    pop.style.display = "block";
+    const rect = ev.currentTarget.getBoundingClientRect();
+    const pw = pop.offsetWidth || 268;
+    const ph = pop.offsetHeight || 310;
+    let left = rect.left;
+    let top = rect.bottom + 6;
+    if (left + pw > window.innerWidth - 10) left = Math.max(10, window.innerWidth - pw - 10);
+    if (top + ph > window.innerHeight - 10) top = Math.max(10, rect.top - ph - 6);
+    pop.style.left = left + "px";
+    pop.style.top = top + "px";
+  }
+
+  function closeTrkCal() {
+    const pop = document.getElementById("trk-cal-popover");
+    if (pop) pop.style.display = "none";
+  }
+
+  function shiftTrkCalMonth(delta) {
+    _trkCal.viewMonth += delta;
+    if (_trkCal.viewMonth < 0) { _trkCal.viewMonth = 11; _trkCal.viewYear -= 1; }
+    if (_trkCal.viewMonth > 11) { _trkCal.viewMonth = 0; _trkCal.viewYear += 1; }
+    renderTrkCal();
+  }
+
+  function pickTrkCalDate(ymd) {
+    const id = _trkCal.id;
+    closeTrkCal();
+    if (id == null) return;
+    patchTracking(id, { next_step_at: ymd });
+  }
+
+  function renderTrkCal() {
+    const pop = document.getElementById("trk-cal-popover");
+    const { viewYear, viewMonth, selected } = _trkCal;
+    const today = trDateStr(0);
+    const first = new Date(Date.UTC(viewYear, viewMonth, 1));
+    const startOffset = (first.getUTCDay() + 6) % 7; // Monday = 0
+    const daysInMonth = new Date(Date.UTC(viewYear, viewMonth + 1, 0)).getUTCDate();
+    const prevDays = new Date(Date.UTC(viewYear, viewMonth, 0)).getUTCDate();
+    const cells = [];
+    for (let i = startOffset - 1; i >= 0; i--) {
+      const d = prevDays - i;
+      const dt = new Date(Date.UTC(viewYear, viewMonth - 1, d));
+      cells.push({ ymd: dt.toISOString().slice(0, 10), num: d, other: true });
+    }
+    for (let d = 1; d <= daysInMonth; d++) {
+      const ymd = `${viewYear}-${String(viewMonth + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+      cells.push({ ymd, num: d, other: false });
+    }
+    while (cells.length % 7 !== 0) {
+      const d = cells.length - (startOffset + daysInMonth) + 1;
+      const dt = new Date(Date.UTC(viewYear, viewMonth + 1, d));
+      cells.push({ ymd: dt.toISOString().slice(0, 10), num: d, other: true });
+    }
+    pop.innerHTML = `
+      <div class="trk-cal-head">
+        <button type="button" class="trk-cal-nav" onclick="shiftTrkCalMonth(-1)" title="Önceki ay">‹</button>
+        <span class="trk-cal-title">${TR_MONTHS[viewMonth]} ${viewYear}</span>
+        <button type="button" class="trk-cal-nav" onclick="shiftTrkCalMonth(1)" title="Sonraki ay">›</button>
+      </div>
+      <div class="trk-cal-dow">${TR_DOWS.map(x => `<span>${x}</span>`).join("")}</div>
+      <div class="trk-cal-grid">
+        ${cells.map(c => {
+          const cls = ["trk-cal-day", c.other ? "other" : "", c.ymd === today ? "today" : "", c.ymd === selected ? "selected" : ""].filter(Boolean).join(" ");
+          return `<button type="button" class="${cls}" onclick="pickTrkCalDate('${c.ymd}')">${c.num}</button>`;
+        }).join("")}
+      </div>
+      <div class="trk-cal-quick">
+        <button type="button" onclick="pickTrkCalDate('${trDateStr(0)}')">Bugün</button>
+        <button type="button" onclick="pickTrkCalDate('${trDateStr(1)}')">Yarın</button>
+        <button type="button" onclick="pickTrkCalDate('${trDateStr(3)}')">+3 gün</button>
+        <button type="button" onclick="pickTrkCalDate('${trDateStr(7)}')">+1 hafta</button>
+        <button type="button" class="clear" onclick="pickTrkCalDate('')">Temizle</button>
+      </div>
+    `;
+  }
+
+  document.addEventListener("click", (e) => {
+    const pop = document.getElementById("trk-cal-popover");
+    if (pop && pop.style.display === "block" && !pop.contains(e.target)) closeTrkCal();
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeTrkCal(); });
+  document.addEventListener("scroll", (e) => {
+    const pop = document.getElementById("trk-cal-popover");
+    if (pop && pop.style.display === "block" && !pop.contains(e.target)) closeTrkCal();
+  }, true);
 
   async function editNote(id) {
     const current = (window._trkNotes && window._trkNotes[id]) || "";
@@ -2720,6 +2945,25 @@
     }
   }
   watchLayoutHeights();
+
+  function toggleTheme() {
+    const isLight = document.documentElement.getAttribute("data-theme") === "light";
+    if (isLight) {
+      document.documentElement.removeAttribute("data-theme");
+      try { localStorage.setItem("outreach_theme", "dark"); } catch (e) {}
+    } else {
+      document.documentElement.setAttribute("data-theme", "light");
+      try { localStorage.setItem("outreach_theme", "light"); } catch (e) {}
+    }
+    syncThemeButtonTitle();
+  }
+  function syncThemeButtonTitle() {
+    const btn = document.getElementById("theme-toggle");
+    if (!btn) return;
+    const isLight = document.documentElement.getAttribute("data-theme") === "light";
+    btn.title = isLight ? "Koyu temaya geç" : "Açık temaya geç";
+  }
+  syncThemeButtonTitle();
 
   // Init
   (async function init() {
