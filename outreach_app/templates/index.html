@@ -335,10 +335,6 @@
 
 <div class="topbar">
   <div class="brand">
-    <button type="button" id="theme-toggle" class="theme-toggle" onclick="toggleTheme()" title="Açık / Koyu Tema" aria-label="Temayı değiştir">
-      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
-      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
-    </button>
     <span class="brand-dot"></span>
     Lead_Outreach_Automatizer
   </div>
@@ -350,6 +346,10 @@
     <div class="kpi success">Yeni Yanıt: <b id="kpi-replies">0</b></div>
   </div>
   <div class="controls">
+    <button type="button" id="theme-toggle" class="theme-toggle" onclick="toggleTheme()" title="Açık / Koyu Tema" aria-label="Temayı değiştir">
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+    </button>
     <div id="auto-send-toggle" class="toggle-pill off" onclick="toggleAutoSend()" title="Otomatik gönderimi aç/kapat">
       <span id="auto-send-label">Otomatik Gönderim: KAPALI (Taslak Modu)</span>
     </div>
@@ -1774,9 +1774,15 @@
     const el = document.getElementById("auto-send-next");
     if (!el || !_autoNextSendAt) return;
     const sec = Math.max(0, Math.round((new Date(_autoNextSendAt) - new Date()) / 1000));
-    el.textContent = sec > 0
-      ? `Sonraki gönderim yaklaşık ${Math.floor(sec / 60)} dk ${sec % 60} sn sonra`
-      : "Sonraki gönderim birazdan...";
+    if (sec <= 0) {
+      el.textContent = "Sonraki gönderim birazdan...";
+    } else if (sec >= 3600) {
+      const h = Math.floor(sec / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      el.textContent = `Sonraki gönderim yaklaşık ${h} sa ${m} dk sonra`;
+    } else {
+      el.textContent = `Sonraki gönderim yaklaşık ${Math.floor(sec / 60)} dk ${sec % 60} sn sonra`;
+    }
   }
 
   async function pollAutoSendStatus() {
@@ -1936,15 +1942,17 @@
         const waiting = c.stage === "cevap_geldi";
         return `
         <div class="list-item ${c.unread_count ? "unread" : ""} ${c.is_starred ? "starred" : ""} ${state.selectedConvKey === key ? "selected" : ""}" data-conv-key="${key}" onclick="openConversation({campaignId:${c.campaign_id}})">
-          <div style="display:flex; justify-content:space-between; gap:6px; align-items:center;">
-            <div style="display:flex; align-items:center; gap:4px; min-width:0; flex:1;">
-              <button type="button" class="star-btn ${c.is_starred ? "active" : ""}" title="${c.is_starred ? "Favorilerden çıkar" : "Favorilere ekle"}" onclick="toggleInboxStar(event, {campaign_id:${c.campaign_id}, starred:${c.is_starred ? "false" : "true"}})">${c.is_starred ? "★" : "☆"}</button>
-              <b style="min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(c.contact_name || c.contact_email)}${c.company_name ? ` <span class="muted" style="font-weight:400;">· ${esc(c.company_name)}</span>` : ""}</b>
+          <div style="display:flex; justify-content:space-between; gap:10px; align-items:stretch;">
+            <div style="min-width:0; flex:1;">
+              <b style="display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(c.contact_name || c.contact_email)}${c.company_name ? ` <span class="muted" style="font-weight:400;">· ${esc(c.company_name)}</span>` : ""}</b>
+              <div style="font-size:12px; margin:2px 0;">${esc(c.last_subject)}</div>
+              <div class="muted">${c.last_is_outbound ? "<b>Siz:</b> " : ""}${esc(c.last_snippet.slice(0, 90))}</div>
             </div>
-            <span class="muted msg-time" title="${esc(fmtDateTimeFull(c.last_at))}">${fmtMsgTime(c.last_at)}</span>
+            <div style="display:flex; flex-direction:column; align-items:center; flex-shrink:0; min-width:58px;">
+              <span class="muted msg-time" title="${esc(fmtDateTimeFull(c.last_at))}">${fmtMsgTime(c.last_at)}</span>
+              <button type="button" class="star-btn ${c.is_starred ? "active" : ""}" style="font-size:44px; line-height:1; margin:auto 0; padding:0;" title="${c.is_starred ? "Favorilerden çıkar" : "Favorilere ekle"}" onclick="toggleInboxStar(event, {campaign_id:${c.campaign_id}, starred:${c.is_starred ? "false" : "true"}})">${c.is_starred ? "★" : "☆"}</button>
+            </div>
           </div>
-          <div style="font-size:12px; margin:2px 0;">${esc(c.last_subject)}</div>
-          <div class="muted">${c.last_is_outbound ? "<b>Siz:</b> " : ""}${esc(c.last_snippet.slice(0, 90))}</div>
           <div style="margin-top:4px; display:flex; gap:5px; flex-wrap:wrap;">
             ${waiting ? `<span class="badge amber">Cevap Bekliyor</span>` : c.stage === "cevap_verildi" ? `<span class="badge green">✓ Cevap Verildi</span>` : `<span class="badge blue">${esc(STAGE_LABELS[c.stage] || c.stage)}</span>`}
             <span class="badge">${c.message_count} mesaj</span>
@@ -1965,15 +1973,17 @@
       const key = "m:" + m.id;
       return `
       <div class="list-item ${m.is_read ? "" : "unread"} ${m.is_starred ? "starred" : ""} ${state.selectedConvKey === key ? "selected" : ""}" data-conv-key="${key}" onclick="openConversation({msgId:${m.id}})">
-        <div style="display:flex; justify-content:space-between; gap:6px; align-items:center;">
-          <div style="display:flex; align-items:center; gap:4px; min-width:0; flex:1;">
-            <button type="button" class="star-btn ${m.is_starred ? "active" : ""}" title="${m.is_starred ? "Favorilerden çıkar" : "Favorilere ekle"}" onclick="toggleInboxStar(event, {msg_id:${m.id}, starred:${m.is_starred ? "false" : "true"}})">${m.is_starred ? "★" : "☆"}</button>
-            <b style="min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${m.is_outbound ? "Kime: " + esc(m.to_email) : esc(m.from_name || m.from_email)}</b>
+        <div style="display:flex; justify-content:space-between; gap:10px; align-items:stretch;">
+          <div style="min-width:0; flex:1;">
+            <b style="display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${m.is_outbound ? "Kime: " + esc(m.to_email) : esc(m.from_name || m.from_email)}</b>
+            <div style="font-size:12px; margin:2px 0;">${esc(m.subject)}</div>
+            <div class="muted">${esc((m.snippet || "").slice(0, 90))}</div>
           </div>
-          <span class="muted msg-time" title="${esc(fmtDateTimeFull(m.received_at))}">${fmtMsgTime(m.received_at)}</span>
+          <div style="display:flex; flex-direction:column; align-items:center; flex-shrink:0; min-width:58px;">
+            <span class="muted msg-time" title="${esc(fmtDateTimeFull(m.received_at))}">${fmtMsgTime(m.received_at)}</span>
+            <button type="button" class="star-btn ${m.is_starred ? "active" : ""}" style="font-size:44px; line-height:1; margin:auto 0; padding:0;" title="${m.is_starred ? "Favorilerden çıkar" : "Favorilere ekle"}" onclick="toggleInboxStar(event, {msg_id:${m.id}, starred:${m.is_starred ? "false" : "true"}})">${m.is_starred ? "★" : "☆"}</button>
+          </div>
         </div>
-        <div style="font-size:12px; margin:2px 0;">${esc(m.subject)}</div>
-        <div class="muted">${esc((m.snippet || "").slice(0, 90))}</div>
         <div style="margin-top:4px; display:flex; gap:5px; flex-wrap:wrap;">
           <span class="badge">${esc(m.account_email)}</span>
           ${m.is_outbound ? `<span class="badge blue">↗ Giden</span>` : ""}
