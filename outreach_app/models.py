@@ -251,6 +251,7 @@ class InboxMessage(Base):
     is_bounce = Column(Boolean, default=False, index=True)
     is_auto_reply = Column(Boolean, default=False, index=True)
     is_discarded = Column(Boolean, default=False, nullable=False, index=True)
+    is_starred = Column(Boolean, default=False, nullable=False, index=True)
 
     created_at = Column(DateTime(timezone=True), default=utcnow)
 

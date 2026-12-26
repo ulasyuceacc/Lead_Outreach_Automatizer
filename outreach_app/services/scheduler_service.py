@@ -972,6 +972,16 @@ def get_auto_send_status(db: Session) -> dict[str, Any]:
     remaining_today = followup_sendable + min(day1_capacity, due_day1_total)
 
     pending_total = db.query(DraftMessage).filter(DraftMessage.status == "draft").count()
+    domain_cooldown_sec = _domain_cooldown_seconds(settings)
+    domain_cooldown_count = 0
+    if domain_cooldown_sec > 0 and pending_total > 0:
+        due_drafts = db.query(DraftMessage.to_email).filter(
+            DraftMessage.status == "draft",
+            DraftMessage.scheduled_for <= now,
+        ).all()
+        domain_cooldown_count = sum(
+            1 for (to_em,) in due_drafts if _is_domain_cooling_down(db, to_em, domain_cooldown_sec, now)
+        )
 
     if not enabled:
         reason = "Otomatik gönderim KAPALI."
@@ -1006,6 +1016,8 @@ def get_auto_send_status(db: Session) -> dict[str, Any]:
         "remaining_today": remaining_today,
         "planned_today": sent_today + remaining_today,
         "pending_total": pending_total,
+        "domain_cooldown_count": domain_cooldown_count,
+        "domain_cooldown_minutes": domain_cooldown_sec // 60,
         "next_send_at": next_send_at,
         "reason": reason,
         "per_account": per_account,

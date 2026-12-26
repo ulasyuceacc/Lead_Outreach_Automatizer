@@ -248,6 +248,15 @@
     }
     .list-item:hover, .list-item.selected { background: rgba(59,130,246,.14); }
     .list-item.unread { border-left: 3px solid var(--accent); }
+    .list-item.starred { background: rgba(245,158,11,.06); border-left: 3px solid var(--amber); }
+    .list-item.starred.unread { border-left-color: var(--amber); }
+    .star-btn {
+      background: transparent; border: none; padding: 0 3px; margin: 0;
+      font-size: 16px; line-height: 1; cursor: pointer; color: var(--muted);
+      transition: color .12s, transform .12s; flex-shrink: 0;
+    }
+    .star-btn:hover { color: var(--amber); transform: scale(1.15); }
+    .star-btn.active { color: #f59e0b; }
     .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
     @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
     .draft-card {
@@ -1787,6 +1796,9 @@
       _autoNextSendAt = st.active ? st.next_send_at : null;
       const parts = [];
       if (st.active) parts.push(`<span id="auto-send-next"></span>`);
+      if (st.domain_cooldown_count > 0) {
+        parts.push(`<span style="color:#fcd34d">${st.domain_cooldown_count} taslak aynı domain bekleme süresinde</span>`);
+      }
       if (st.last_sent_info) parts.push(`Son gönderim: ${esc(st.last_sent_info)} (${new Date(st.last_sent_at).toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit" })})`);
       if (st.last_error) parts.push(`<span style="color:#fca5a5">Son uyarı: ${esc(st.last_error)}</span>`);
       document.getElementById("auto-send-sub").innerHTML = parts.join(" | ");
@@ -1923,9 +1935,12 @@
         const key = "c:" + c.campaign_id;
         const waiting = c.stage === "cevap_geldi";
         return `
-        <div class="list-item ${c.unread_count ? "unread" : ""} ${state.selectedConvKey === key ? "selected" : ""}" data-conv-key="${key}" onclick="openConversation({campaignId:${c.campaign_id}})">
-          <div style="display:flex; justify-content:space-between; gap:6px;">
-            <b style="min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(c.contact_name || c.contact_email)}${c.company_name ? ` <span class="muted" style="font-weight:400;">· ${esc(c.company_name)}</span>` : ""}</b>
+        <div class="list-item ${c.unread_count ? "unread" : ""} ${c.is_starred ? "starred" : ""} ${state.selectedConvKey === key ? "selected" : ""}" data-conv-key="${key}" onclick="openConversation({campaignId:${c.campaign_id}})">
+          <div style="display:flex; justify-content:space-between; gap:6px; align-items:center;">
+            <div style="display:flex; align-items:center; gap:4px; min-width:0; flex:1;">
+              <button type="button" class="star-btn ${c.is_starred ? "active" : ""}" title="${c.is_starred ? "Favorilerden çıkar" : "Favorilere ekle"}" onclick="toggleInboxStar(event, {campaign_id:${c.campaign_id}, starred:${c.is_starred ? "false" : "true"}})">${c.is_starred ? "★" : "☆"}</button>
+              <b style="min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(c.contact_name || c.contact_email)}${c.company_name ? ` <span class="muted" style="font-weight:400;">· ${esc(c.company_name)}</span>` : ""}</b>
+            </div>
             <span class="muted msg-time" title="${esc(fmtDateTimeFull(c.last_at))}">${fmtMsgTime(c.last_at)}</span>
           </div>
           <div style="font-size:12px; margin:2px 0;">${esc(c.last_subject)}</div>
@@ -1949,9 +1964,12 @@
     box.innerHTML = rows.map(m => {
       const key = "m:" + m.id;
       return `
-      <div class="list-item ${m.is_read ? "" : "unread"} ${state.selectedConvKey === key ? "selected" : ""}" data-conv-key="${key}" onclick="openConversation({msgId:${m.id}})">
-        <div style="display:flex; justify-content:space-between; gap:6px;">
-          <b style="min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${m.is_outbound ? "Kime: " + esc(m.to_email) : esc(m.from_name || m.from_email)}</b>
+      <div class="list-item ${m.is_read ? "" : "unread"} ${m.is_starred ? "starred" : ""} ${state.selectedConvKey === key ? "selected" : ""}" data-conv-key="${key}" onclick="openConversation({msgId:${m.id}})">
+        <div style="display:flex; justify-content:space-between; gap:6px; align-items:center;">
+          <div style="display:flex; align-items:center; gap:4px; min-width:0; flex:1;">
+            <button type="button" class="star-btn ${m.is_starred ? "active" : ""}" title="${m.is_starred ? "Favorilerden çıkar" : "Favorilere ekle"}" onclick="toggleInboxStar(event, {msg_id:${m.id}, starred:${m.is_starred ? "false" : "true"}})">${m.is_starred ? "★" : "☆"}</button>
+            <b style="min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${m.is_outbound ? "Kime: " + esc(m.to_email) : esc(m.from_name || m.from_email)}</b>
+          </div>
           <span class="muted msg-time" title="${esc(fmtDateTimeFull(m.received_at))}">${fmtMsgTime(m.received_at)}</span>
         </div>
         <div style="font-size:12px; margin:2px 0;">${esc(m.subject)}</div>
@@ -1965,6 +1983,17 @@
         </div>
       </div>`;
     }).join("");
+  }
+
+  async function toggleInboxStar(ev, payload) {
+    ev.stopPropagation();
+    try {
+      const r = await api("/api/inbox/conversation/star", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+      });
+      toast(r.is_starred ? "Favorilere eklendi." : "Favorilerden çıkarıldı.");
+      await loadInbox();
+    } catch (e) { toast(e.message, true); }
   }
 
   async function openConversation({ campaignId = null, msgId = null }) {
