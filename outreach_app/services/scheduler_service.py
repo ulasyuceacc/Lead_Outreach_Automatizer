@@ -677,6 +677,37 @@ def _is_domain_cooling_down(
     return recent is not None
 
 
+def _domain_cooldown_until(
+    db: Session, to_email: str | None, cooldown_seconds: int, now: datetime
+) -> datetime | None:
+    """When the same-domain cooldown expires (UTC), or None if ready to send now."""
+    if cooldown_seconds <= 0:
+        return None
+    dom = email_domain(to_email)
+    if not dom or dom in FREE_MAIL_DOMAINS:
+        return None
+    cutoff = now - timedelta(seconds=cooldown_seconds)
+    recent = (
+        db.query(DraftMessage.status, DraftMessage.sent_at)
+        .filter(
+            or_(
+                DraftMessage.status == "sending",
+                and_(DraftMessage.status == "sent", DraftMessage.sent_at >= cutoff),
+            ),
+            DraftMessage.to_email.ilike(f"%@{dom}"),
+        )
+        .order_by(DraftMessage.sent_at.desc())
+        .first()
+    )
+    if not recent:
+        return None
+    status, sent_at = recent
+    if status == "sending" or not sent_at:
+        return now + timedelta(seconds=cooldown_seconds)
+    s_utc = sent_at if sent_at.tzinfo else sent_at.replace(tzinfo=timezone.utc)
+    return s_utc + timedelta(seconds=cooldown_seconds)
+
+
 def _first_domain_ready_draft(
     db: Session, candidates: list[DraftMessage], cooldown_seconds: int, now: datetime
 ) -> DraftMessage | None:
@@ -921,7 +952,29 @@ def get_auto_send_status(db: Session) -> dict[str, Any]:
     min_j = int(settings.get("min_jitter_seconds", "180") or 180)
 
     enabled_followups = [d for d in enabled_followup_days(settings) if d > 1]
+    domain_cooldown_sec = _domain_cooldown_seconds(settings)
     accounts = db.query(EmailAccount).filter(EmailAccount.is_active == True).all()  # noqa: E712
+
+    # Day-1 drafts form a shared pool: any account with Day-1 capacity can send them
+    due_day1_emails = [
+        em
+        for (em,) in db.query(DraftMessage.to_email)
+        .filter(
+            DraftMessage.status == "draft",
+            DraftMessage.step_day == 1,
+            DraftMessage.scheduled_for <= now,
+        )
+        .all()
+    ]
+    due_day1_total = len(due_day1_emails)
+    day1_ready_at = None
+    if due_day1_emails:
+        day1_times = [
+            _domain_cooldown_until(db, em, domain_cooldown_sec, now) or now
+            for em in due_day1_emails
+        ]
+        day1_ready_at = min(day1_times)
+
     sent_today = 0
     followup_sendable = 0
     day1_capacity = 0
@@ -931,18 +984,22 @@ def get_auto_send_status(db: Session) -> dict[str, Any]:
         sent_today += acc.sent_today
         total_left = max(0, acc.daily_limit - acc.sent_today)
         day1_left = max(0, new_limit - count_day1_sent_today(db, acc.id))
-        due_followups = (
-            db.query(DraftMessage)
-            .filter(
-                DraftMessage.status == "draft",
-                DraftMessage.account_id == acc.id,
-                DraftMessage.step_day.in_(enabled_followups),
-                DraftMessage.scheduled_for <= now,
-            )
-            .count()
+        due_followup_emails = (
+            [
+                em
+                for (em,) in db.query(DraftMessage.to_email)
+                .filter(
+                    DraftMessage.status == "draft",
+                    DraftMessage.account_id == acc.id,
+                    DraftMessage.step_day.in_(enabled_followups),
+                    DraftMessage.scheduled_for <= now,
+                )
+                .all()
+            ]
             if enabled_followups
-            else 0
+            else []
         )
+        due_followups = len(due_followup_emails)
         f_send = min(total_left, due_followups)
         d1_cap = min(total_left - f_send, day1_left)
         followup_sendable += f_send
@@ -957,22 +1014,24 @@ def get_auto_send_status(db: Session) -> dict[str, Any]:
                 "hold_minutes": (hold + 59) // 60,
             }
         )
-        if f_send + d1_cap > 0 and not hold:
+        if not hold:
             last = acc.last_send_at
             if last and last.tzinfo is None:
                 last = last.replace(tzinfo=timezone.utc)
-            next_send_candidates.append(max(now, last + timedelta(seconds=min_j)) if last else now)
+            acc_ready = max(now, last + timedelta(seconds=min_j)) if last else now
+            draft_times = []
+            if f_send > 0:
+                draft_times.append(
+                    min(_domain_cooldown_until(db, em, domain_cooldown_sec, now) or now for em in due_followup_emails)
+                )
+            if d1_cap > 0 and day1_ready_at is not None:
+                draft_times.append(day1_ready_at)
+            if draft_times:
+                next_send_candidates.append(max(acc_ready, min(draft_times)))
 
-    # Day-1 drafts form a shared pool: any account with Day-1 capacity can send them
-    due_day1_total = db.query(DraftMessage).filter(
-        DraftMessage.status == "draft",
-        DraftMessage.step_day == 1,
-        DraftMessage.scheduled_for <= now,
-    ).count()
     remaining_today = followup_sendable + min(day1_capacity, due_day1_total)
 
     pending_total = db.query(DraftMessage).filter(DraftMessage.status == "draft").count()
-    domain_cooldown_sec = _domain_cooldown_seconds(settings)
     domain_cooldown_count = 0
     if domain_cooldown_sec > 0 and pending_total > 0:
         due_drafts = db.query(DraftMessage.to_email).filter(
